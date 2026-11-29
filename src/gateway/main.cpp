@@ -9,6 +9,9 @@
 //                  jumper ตั้ง H (retrigger), หมุน Time ไปทางน้อยสุด — firmware นับเวลาเอง
 //   Servo SG90   : แดง -> VIN, น้ำตาล -> GND, ส้ม (สัญญาณ) -> GPIO26
 //                  ถ้าบอร์ดรีเซ็ตตอน servo ขยับ: ใส่ C 470-1000µF คร่อม VIN-GND ใกล้ servo
+//   ปุ่มหยุด (โมดูลปุ่ม 3 ขา) : VCC -> 3V3 (ห้าม VIN), GND -> GND, OUT -> GPIO25  ไม่ต้องใส่ R (มี pull-up บนโมดูล)
+//                  กดแล้ว OUT เป็น HIGH แทน LOW -> ตั้ง STOP_BTN_ACTIVE_LOW=0 ใน platformio.ini
+//   LED สถานะ    : LED บนบอร์ด (GPIO2) ติด = หยุดอยู่, กระพริบ = กำลัง calibrate
 //
 // library PubSubClient ติดตั้งให้อัตโนมัติจาก lib_deps ใน platformio.ini
 
@@ -21,11 +24,18 @@
 #include <esp_arduino_version.h>  // ESP_ARDUINO_VERSION_MAJOR (แยก API core 2.x / 3.x)
 #endif
 #include <PubSubClient.h>
+#ifndef PIO_UNIT_TESTING
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#endif
 #include "packet.h"
 #if __has_include("secrets.h")
 #include "secrets.h"
 #else
 #error "Missing include/secrets.h -> copy include/secrets.h.example to include/secrets.h and fill in real values"
+#endif
+#ifndef DISCORD_WEBHOOK_URL
+#define DISCORD_WEBHOOK_URL ""  // secrets.h รุ่นเก่ายังไม่มีบรรทัดนี้ = ปิดการแจ้งเตือน
 #endif
 
 // ---------------- Config ----------------
@@ -33,6 +43,14 @@ static const int      PIN_TRIG            = 14;
 static const int      PIN_ECHO            = 13;
 static const int      PIN_PIR             = 27;
 static const int      PIN_SERVO           = 26;
+#ifndef STOP_BTN_PIN
+#define STOP_BTN_PIN 25
+#endif
+#ifndef STOP_BTN_ACTIVE_LOW
+#define STOP_BTN_ACTIVE_LOW 1  // โมดูลแบบ KY-004: ปล่อย = HIGH, กด = LOW
+#endif
+static const int      PIN_STOP_BTN        = STOP_BTN_PIN;
+static const int      PIN_STATUS_LED      = 2;      // LED บนบอร์ด ESP32 DevKit
 static const uint32_t ULTRA_PERIOD_MS     = 100;
 static const uint32_t PUBLISH_INTERVAL_MS = 1000;   // ถ้าเปลือง quota NETPIE ปรับเป็น 2000-5000
 static const uint32_t NODE_TIMEOUT_MS     = 3000;   // ไม่ได้ยิน node เกินนี้ = offline
@@ -92,6 +110,8 @@ struct NodeState {
   uint32_t   received;
   uint32_t   lost;  // นับจากช่องว่างของ seq
   int8_t     rssi;
+  uint8_t    mac[6];  // จำไว้ส่งคำสั่งกลับ (calibrate)
+  bool       peer;    // เพิ่มเป็น ESP-NOW peer แล้ว
 };
 static NodeState nodes[MAX_NODES + 1];  // index = node_id (1..MAX_NODES)
 
@@ -102,6 +122,16 @@ static float nodePdr(const NodeState &n) {
   return total ? 100.0f * n.received / total : 0.0f;
 }
 
+static bool addPeer(const uint8_t mac[6]) {
+  if (esp_now_is_peer_exist(mac)) return true;
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, mac, 6);
+  peer.channel = 0;  // 0 = channel ปัจจุบัน (ของ Wi-Fi ที่ต่ออยู่)
+  peer.ifidx   = WIFI_IF_STA;
+  peer.encrypt = false;
+  return esp_now_add_peer(&peer) == ESP_OK;
+}
+
 void handlePacket(const RxItem &it) {
   const NodePacket &p = it.pkt;
   if (p.version != PACKET_VERSION || p.node_id < 1 || p.node_id > MAX_NODES) {
@@ -109,6 +139,10 @@ void handlePacket(const RxItem &it) {
     return;
   }
   NodeState &n = nodes[p.node_id];
+  if (!n.peer || memcmp(n.mac, it.mac, 6) != 0) {  // node ใหม่ หรือเปลี่ยนบอร์ด -> จำ MAC ไว้ส่งคำสั่งกลับ
+    memcpy(n.mac, it.mac, 6);
+    n.peer = addPeer(it.mac);
+  }
   if (n.seen) {
     if (p.seq == n.last.seq) return;  // ซ้ำ (retry) ไม่นับซ้ำ
     if (p.seq > n.last.seq) {
@@ -212,6 +246,126 @@ void idle() {
   }
 }
 }  // namespace servo
+
+// ---------------- ปุ่มหยุด (manual stop) + calibrate ทุก node ----------------
+// โจทย์ข้อ 4.3: ชิ้นส่วนที่ขยับต้องหยุดได้อย่างปลอดภัย -> มีทั้ง manual stop (ปุ่มนี้) และ timeout (servo::HOLD_MS)
+//   กดลง ตอนทำงานปกติ   : หยุดทันที ธงลงตำแหน่งปลอดภัยแล้วตัด PWM และไม่ยกธงอีกจนกว่าจะปลด
+//   กดสั้น ตอนหยุดอยู่    : กลับมาทำงาน (เริ่มนับเวลา ALERT_AFTER_MS ใหม่)
+//   กดค้าง 3 s           : ส่งคำสั่ง calibrate ไป node ทุกตัวทาง ESP-NOW ระหว่างนั้นยังหยุดอยู่
+//                          ครบ CAL_PAUSE_MS แล้วกลับมาทำงานเอง (กดอีกครั้งระหว่างนั้น = ยกเลิก ไม่กลับมาเอง)
+// ISR จดแค่เวลาขอบกด งานจริงทำใน loop (deferred processing) — servo ถูกสั่งจาก loop เท่านั้น
+// ถึง loop จะค้างอยู่ (เช่นรอต่อ MQTT) ธงก็เริ่มขยับใหม่ไม่ได้ก่อนที่ปุ่มจะถูกอ่าน
+namespace estop {
+const uint32_t DEBOUNCE_MS  = 30;
+const uint32_t HOLD_CAL_MS  = 3000;
+const uint32_t CAL_PAUSE_MS = 5000;  // node วัดนิ่ง ~2 s (+ส่งข้อมูลกลับมา) ระหว่างนี้ไม่เอาท่ามาตัดสิน
+const int      CMD_REPEATS  = 3;     // ส่งคำสั่งซ้ำกันหล่น node ทำครั้งเดียวต่อ cmd_id
+const uint32_t CMD_GAP_MS   = 150;
+
+volatile bool     edge   = false;
+volatile uint32_t edgeMs = 0;
+bool     stopped = false, calibrating = false;
+bool     down = false, holdArmed = false, resumeOnRelease = false;
+uint32_t changeMs = 0, pressMs = 0, calStartMs = 0, lastCmdMs = 0, cmdId = 0;
+int      cmdLeft = 0;
+uint32_t presses = 0, cmdSent = 0, cmdFail = 0;
+
+void IRAM_ATTR onEdge() {
+  edgeMs = millis();
+  edge   = true;
+}
+
+bool readDown() { return digitalRead(PIN_STOP_BTN) == (STOP_BTN_ACTIVE_LOW ? LOW : HIGH); }
+
+void begin() {
+  pinMode(PIN_STOP_BTN, STOP_BTN_ACTIVE_LOW ? INPUT_PULLUP : INPUT_PULLDOWN);  // ยังไม่ต่อปุ่ม = ไม่กด
+  attachInterrupt(digitalPinToInterrupt(PIN_STOP_BTN), onEdge, STOP_BTN_ACTIVE_LOW ? FALLING : RISING);
+  pinMode(PIN_STATUS_LED, OUTPUT);
+  digitalWrite(PIN_STATUS_LED, LOW);
+}
+
+void sendCalibrate() {
+  GatewayCommand c = {CMD_VERSION, CMD_MAGIC, CMD_CALIBRATE, cmdId};
+  for (int id = 1; id <= MAX_NODES; id++) {
+    const NodeState &n = nodes[id];
+    if (!n.peer) continue;
+    bool ok = esp_now_send(n.mac, (const uint8_t *)&c, sizeof(c)) == ESP_OK;
+    ok ? cmdSent++ : cmdFail++;
+    if (cmdLeft == CMD_REPEATS - 1)  // พิมพ์รอบแรกรอบเดียว
+      Serial.printf("[CAL] calibrate -> node %c %s\n", toupper(nodeTag(id)), ok ? "sent" : "SEND FAILED");
+  }
+}
+
+void startCalibration(uint32_t now) {
+  calibrating = true;
+  calStartMs  = now;
+  cmdId       = now | 1;  // ไม่ซ้ำกับครั้งก่อน และไม่เป็น 0 (ค่าเริ่มต้นของ node)
+  cmdLeft     = CMD_REPEATS;
+  lastCmdMs   = now - CMD_GAP_MS;
+  Serial.println("[CAL] button held 3 s -> calibrate all nodes (sit straight and keep still)");
+}
+
+void onPress(uint32_t now) {
+  presses++;
+  pressMs   = now;
+  holdArmed = true;
+  if (!stopped) {
+    stopped         = true;
+    resumeOnRelease = false;  // กดครั้งนี้ใช้หยุด ปล่อยแล้วยังหยุดอยู่
+    servo::write(SERVO_DOWN_DEG);
+    Serial.println("[STOP] stopped by button: flag down, servo off (press again to resume)");
+  } else if (calibrating) {
+    calibrating     = false;  // ยกเลิกการกลับมาทำงานเอง
+    resumeOnRelease = false;
+    Serial.println("[STOP] auto-resume cancelled, still stopped");
+  } else {
+    resumeOnRelease = true;
+  }
+}
+
+void onRelease() {
+  holdArmed = false;
+  if (resumeOnRelease) {
+    resumeOnRelease = false;
+    stopped         = false;
+    Serial.println("[STOP] resumed by button");
+  }
+}
+
+// เรียกทุกรอบของ loop ก่อน updateAlert
+void update(uint32_t now) {
+  bool level = readDown();
+  bool e = edge;
+  edge = false;
+  if (e && (int32_t)(edgeMs - changeMs) < (int32_t)DEBOUNCE_MS) e = false;  // เด้งตอนปล่อยปุ่ม ไม่ใช่การกดใหม่
+  if (!down && (level || e) && now - changeMs >= DEBOUNCE_MS) {  // e: กดสั้นมากจน loop อ่านระดับไม่ทัน
+    down     = true;
+    changeMs = now;
+    onPress(now);
+  } else if (down && !level && now - changeMs >= DEBOUNCE_MS) {
+    down     = false;
+    changeMs = now;
+    onRelease();
+  }
+  if (down && holdArmed && now - pressMs >= HOLD_CAL_MS) {
+    holdArmed       = false;
+    resumeOnRelease = false;
+    startCalibration(now);
+  }
+  if (cmdLeft > 0 && now - lastCmdMs >= CMD_GAP_MS) {
+    lastCmdMs = now;
+    cmdLeft--;
+    sendCalibrate();
+  }
+  if (calibrating && now - calStartMs >= CAL_PAUSE_MS) {
+    calibrating = false;
+    stopped     = false;
+    Serial.println("[CAL] done -> resumed");
+  }
+  bool led = calibrating ? (now / 250) % 2 : stopped;
+  digitalWrite(PIN_STATUS_LED, led ? HIGH : LOW);
+}
+}  // namespace estop
 
 // ---------------- Ultrasonic (median ของ 5 ค่าล่าสุด) ----------------
 static float distBuf[5];
@@ -323,12 +477,243 @@ void updateAlert(uint32_t now) {
   alert.tooClose = dist > 0 && dist < TOO_CLOSE_CM;
   alert.slouch   = aOnline && (a.last.flags & FLAG_IMU_OK) && fabsf(a.last.pitch_deg) > SLOUCH_PITCH_DEG;
   alert.aiBad    = aiOk && ai.present && ai.bad;
-  bool bad = alert.present && (alert.tooClose || alert.slouch || alert.aiBad);
+  // หยุดอยู่ = ไม่นับว่าไม่ดี ธงจึงลงค้าง และกลับมาทำงานแล้วต้องไม่ดีครบ ALERT_AFTER_MS ใหม่ก่อนยก
+  bool bad = !estop::stopped && alert.present && (alert.tooClose || alert.slouch || alert.aiBad);
   if (bad && !alert.bad) alert.badSinceMs = now;
   alert.bad    = bad;
   alert.flagUp = bad && now - alert.badSinceMs >= ALERT_AFTER_MS;
   servo::write(alert.flagUp ? SERVO_UP_DEG : SERVO_DOWN_DEG);
 }
+
+// ---------------- แจ้งเตือน Discord (M6) ----------------
+// loop แค่ตรวจเหตุการณ์แล้วใส่ข้อความลง queue (ไม่บล็อก) ส่วน task แยกเป็นคนส่ง HTTPS
+// เพราะการต่อ TLS ใช้เวลา 1-2 s ถ้าทำใน loop ปุ่มหยุด / servo / ESP-NOW จะสะดุด
+// กันข้อความรัว: ธงเตือนส่งไม่เกิน 1 ครั้งต่อนาที, สถานะปุ่มต้องนิ่ง 2 s, node ต้องเงียบ 15 s ก่อนแจ้งว่าหลุด
+namespace notify {
+const uint32_t FLAG_COOLDOWN_MS = 60000;
+const uint32_t STOP_STABLE_MS   = 2000;
+const uint32_t NODE_OFFLINE_MS  = 15000;  // node A calibrate แล้วลองซ้ำได้ถึง ~11 s ไม่นับว่าหลุด
+const uint32_t NODE_ONLINE_MS   = 2000;
+const int      QUEUE_LEN = 8, MAX_TRIES = 3;
+
+struct Msg {
+  char text[240];
+};
+QueueHandle_t     queue = nullptr;
+volatile uint32_t sent = 0, failed = 0, dropped = 0;
+
+bool enabled() { return DISCORD_WEBHOOK_URL[0] != 0; }
+
+bool post(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+bool post(const char *fmt, ...) {
+  if (!queue) return false;
+  Msg m;
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(m.text, sizeof(m.text), fmt, ap);
+  va_end(ap);
+  Serial.printf("[NOTIFY] %s\n", m.text);
+  if (xQueueSend(queue, &m, 0) != pdTRUE) {  // queue เต็ม (เน็ตหลุดนาน) -> ทิ้ง ไม่รอ
+    dropped++;
+    return false;
+  }
+  return true;
+}
+
+// ข้อความเป็น JSON string: escape " \ และอักขระควบคุม
+size_t jsonEscape(const char *in, char *out, size_t cap) {
+  size_t n = 0;
+  for (; *in && n + 7 < cap; in++) {
+    unsigned char c = (unsigned char)*in;
+    if (c == '"' || c == '\\') { out[n++] = '\\'; out[n++] = (char)c; }
+    else if (c == '\n') { out[n++] = '\\'; out[n++] = 'n'; }
+    else if (c < 0x20) n += snprintf(out + n, cap - n, "\\u%04x", c);
+    else out[n++] = (char)c;
+  }
+  out[n] = 0;
+  return n;
+}
+
+// สถานะที่ต้องนิ่งก่อนแจ้ง: คืน true ครั้งเดียวเมื่อค่าใหม่คงอยู่ครบ stableMs และต่างจากที่แจ้งไปล่าสุด
+struct Watch {
+  bool     reported, cur;
+  uint32_t sinceMs;
+};
+bool settle(Watch &w, bool v, uint32_t now, uint32_t stableMs) {
+  if (v != w.cur) {
+    w.cur     = v;
+    w.sinceMs = now;
+  }
+  if (w.cur != w.reported && now - w.sinceMs >= stableMs) {
+    w.reported = w.cur;
+    return true;
+  }
+  return false;
+}
+
+Watch    stopW = {}, nodeW[MAX_NODES + 1] = {};
+bool     lastFlag = false, lastCal = false, flagMsgSent = false;
+uint32_t lastFlagMsgMs = 0;
+
+static const char *nodeName(int id) {
+  return id == NODE_A ? "Node A (คอ)" : id == NODE_B ? "Node B (เก้าอี้)" : "Node ?";
+}
+
+static void append(char *buf, size_t cap, size_t &n, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+static void append(char *buf, size_t cap, size_t &n, const char *fmt, ...) {
+  if (n >= cap) return;
+  va_list ap;
+  va_start(ap, fmt);
+  int w = vsnprintf(buf + n, cap - n, fmt, ap);
+  va_end(ap);
+  if (w > 0) n = min(n + (size_t)w, cap - 1);
+}
+
+// เรียกใน loop หลัง updateAlert
+void check(uint32_t now) {
+  if (!queue) return;
+
+  if (alert.flagUp && !lastFlag && (!flagMsgSent || now - lastFlagMsgMs >= FLAG_COOLDOWN_MS)) {
+    char   why[128] = "";
+    size_t n = 0;
+    if (alert.slouch)   append(why, sizeof(why), n, " ก้ม/เงย %.0f° (เกิน %.0f°)", nodes[NODE_A].last.pitch_deg, SLOUCH_PITCH_DEG);
+    if (alert.tooClose) append(why, sizeof(why), n, " ใกล้จอ %.0f cm", distanceMedianCm());
+    if (alert.aiBad)    append(why, sizeof(why), n, " AI จากกล้องบอกว่าท่าไม่ดี (p=%.2f)", ai.p);
+    post("⚠️ นั่งผิดท่านานเกิน %lu วินาที ธงเตือนขึ้นแล้ว —%s", (unsigned long)(ALERT_AFTER_MS / 1000), why);
+    flagMsgSent   = true;
+    lastFlagMsgMs = now;
+  }
+  lastFlag = alert.flagUp;
+
+  if (estop::calibrating && !lastCal) post("🎯 สั่ง calibrate ทุก node จากปุ่มที่ gateway (นั่งตรงนิ่ง ๆ 2 วินาที)");
+  lastCal = estop::calibrating;
+
+  if (settle(stopW, estop::stopped, now, STOP_STABLE_MS))
+    post(estop::stopped ? "⏸️ ระบบหยุดด้วยปุ่มที่ gateway — ธงจะไม่ขึ้นจนกว่าจะกดอีกครั้ง" : "▶️ ระบบกลับมาทำงานแล้ว");
+
+  for (int id = 1; id <= MAX_NODES; id++) {
+    const NodeState &n = nodes[id];
+    if (!n.seen) continue;
+    bool alive = now - n.last_rx_ms < NODE_OFFLINE_MS;
+    if (settle(nodeW[id], alive, now, alive ? NODE_ONLINE_MS : 0)) {
+      if (alive) post("✅ %s เชื่อมต่อแล้ว", nodeName(id));
+      else post("🔌 %s ขาดการเชื่อมต่อ (ไม่ได้รับข้อมูลนาน %lu วินาที)", nodeName(id),
+                (unsigned long)(NODE_OFFLINE_MS / 1000));
+    }
+  }
+}
+
+static const char *resetReasonText() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "เสียบไฟ";
+    case ESP_RST_SW:       return "สั่งรีสตาร์ต";
+    case ESP_RST_PANIC:    return "firmware crash";
+    case ESP_RST_BROWNOUT: return "ไฟตก (brownout) — เช็กไฟ USB / servo";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:      return "watchdog";
+    default:               return "อื่น ๆ";
+  }
+}
+
+#ifndef PIO_UNIT_TESTING
+// root CA ของ discord.com: ใบ cert ออกโดย Google Trust Services (WE1 -> GTS Root R4) ใช้ได้ถึงปี 2036
+// ใส่ R1 ไว้ด้วยเผื่อ Google สลับไปใช้ chain ของ R1 — ตรวจ cert จริง ไม่ใช้ setInsecure()
+static const char *DISCORD_ROOT_CA = R"PEM(
+-----BEGIN CERTIFICATE-----
+MIICCTCCAY6gAwIBAgINAgPlwGjvYxqccpBQUjAKBggqhkjOPQQDAzBHMQswCQYD
+VQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIG
+A1UEAxMLR1RTIFJvb3QgUjQwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAwMDAw
+WjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2Vz
+IExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjQwdjAQBgcqhkjOPQIBBgUrgQQAIgNi
+AATzdHOnaItgrkO4NcWBMHtLSZ37wWHO5t5GvWvVYRg1rkDdc/eJkTBa6zzuhXyi
+QHY7qca4R9gq55KRanPpsXI5nymfopjTX15YhmUPoYRlBtHci8nHc8iMai/lxKvR
+HYqjQjBAMA4GA1UdDwEB/wQEAwIBhjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQW
+BBSATNbrdP9JNqPV2Py1PsVq8JQdjDAKBggqhkjOPQQDAwNpADBmAjEA6ED/g94D
+9J+uHXqnLrmvT/aDHQ4thQEd0dlq7A/Cr8deVl5c1RxYIigL9zC2L7F8AjEA8GE8
+p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIFVzCCAz+gAwIBAgINAgPlk28xsBNJiGuiFzANBgkqhkiG9w0BAQwFADBHMQsw
+CQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEU
+MBIGA1UEAxMLR1RTIFJvb3QgUjEwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAw
+MDAwWjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZp
+Y2VzIExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjEwggIiMA0GCSqGSIb3DQEBAQUA
+A4ICDwAwggIKAoICAQC2EQKLHuOhd5s73L+UPreVp0A8of2C+X0yBoJx9vaMf/vo
+27xqLpeXo4xL+Sv2sfnOhB2x+cWX3u+58qPpvBKJXqeqUqv4IyfLpLGcY9vXmX7w
+Cl7raKb0xlpHDU0QM+NOsROjyBhsS+z8CZDfnWQpJSMHobTSPS5g4M/SCYe7zUjw
+TcLCeoiKu7rPWRnWr4+wB7CeMfGCwcDfLqZtbBkOtdh+JhpFAz2weaSUKK0Pfybl
+qAj+lug8aJRT7oM6iCsVlgmy4HqMLnXWnOunVmSPlk9orj2XwoSPwLxAwAtcvfaH
+szVsrBhQf4TgTM2S0yDpM7xSma8ytSmzJSq0SPly4cpk9+aCEI3oncKKiPo4Zor8
+Y/kB+Xj9e1x3+naH+uzfsQ55lVe0vSbv1gHR6xYKu44LtcXFilWr06zqkUspzBmk
+MiVOKvFlRNACzqrOSbTqn3yDsEB750Orp2yjj32JgfpMpf/VjsPOS+C12LOORc92
+wO1AK/1TD7Cn1TsNsYqiA94xrcx36m97PtbfkSIS5r762DL8EGMUUXLeXdYWk70p
+aDPvOmbsB4om3xPXV2V4J95eSRQAogB/mqghtqmxlbCluQ0WEdrHbEg8QOB+DVrN
+VjzRlwW5y0vtOUucxD/SVRNuJLDWcfr0wbrM7Rv1/oFB2ACYPTrIrnqYNxgFlQID
+AQABo0IwQDAOBgNVHQ8BAf8EBAMCAYYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4E
+FgQU5K8rJnEaK0gnhS9SZizv8IkTcT4wDQYJKoZIhvcNAQEMBQADggIBAJ+qQibb
+C5u+/x6Wki4+omVKapi6Ist9wTrYggoGxval3sBOh2Z5ofmmWJyq+bXmYOfg6LEe
+QkEzCzc9zolwFcq1JKjPa7XSQCGYzyI0zzvFIoTgxQ6KfF2I5DUkzps+GlQebtuy
+h6f88/qBVRRiClmpIgUxPoLW7ttXNLwzldMXG+gnoot7TiYaelpkttGsN/H9oPM4
+7HLwEXWdyzRSjeZ2axfG34arJ45JK3VmgRAhpuo+9K4l/3wV3s6MJT/KYnAK9y8J
+ZgfIPxz88NtFMN9iiMG1D53Dn0reWVlHxYciNuaCp+0KueIHoI17eko8cdLiA6Ef
+MgfdG+RCzgwARWGAtQsgWSl4vflVy2PFPEz0tv/bal8xa5meLMFrUKTX5hgUvYU/
+Z6tGn6D/Qqc6f1zLXbBwHSs09dR2CQzreExZBfMzQsNhFRAbd03OIozUhfJFfbdT
+6u9AWpQKXCBfTkBdYiJ23//OYb2MI3jSNwLgjt7RETeJ9r/tSQdirpLsQBqvFAnZ
+0E6yove+7u7Y/9waLd64NnHi/Hm3lCXRSHNboTXns5lndcEZOitHTtNCjv0xyBZm
+2tIMPNuzjsmhDYAPexZ3FL//2wmUspO8IFgV6dtxQ/PeEMMA3KgqlbbC1j+Qa3bb
+bP6MvPJwNQzcmRk13NfIRmPVNnGuV/u3gm3c
+-----END CERTIFICATE-----
+)PEM";
+
+static int httpPost(const char *json) {
+  WiFiClientSecure tls;
+  tls.setCACert(DISCORD_ROOT_CA);
+  HTTPClient http;
+  http.setTimeout(8000);
+  if (!http.begin(tls, DISCORD_WEBHOOK_URL)) return -1;
+  http.addHeader("Content-Type", "application/json");
+  int code = http.POST((uint8_t *)json, strlen(json));
+  http.end();
+  return code;
+}
+
+// task ของการแจ้งเตือน: priority ต่ำ อยู่ core 0 (loop อยู่ core 1) รอข้อความจาก queue แล้วส่งทีละอัน
+static void task(void *) {
+  Msg  m;
+  char esc[sizeof(m.text) * 2], json[sizeof(esc) + 24];
+  for (;;) {
+    if (xQueueReceive(queue, &m, portMAX_DELAY) != pdTRUE) continue;
+    jsonEscape(m.text, esc, sizeof(esc));
+    snprintf(json, sizeof(json), "{\"content\":\"%s\"}", esc);
+    for (int i = 1; i <= MAX_TRIES; i++) {
+      while (WiFi.status() != WL_CONNECTED) vTaskDelay(pdMS_TO_TICKS(1000));  // เน็ตหลุด: รอ ไม่ทิ้งข้อความ
+      int code = httpPost(json);
+      if (code >= 200 && code < 300) {
+        sent++;
+        Serial.printf("[NOTIFY] Discord OK (HTTP %d, sent=%lu)\n", code, (unsigned long)sent);
+        break;
+      }
+      Serial.printf("[NOTIFY] Discord HTTP %d (try %d/%d)\n", code, i, MAX_TRIES);
+      if (i == MAX_TRIES) failed++;
+      else vTaskDelay(pdMS_TO_TICKS(code == 429 ? 5000 : 2000));  // 429 = ส่งถี่เกิน รอนานขึ้น
+    }
+  }
+}
+#endif
+
+void begin() {
+  if (!enabled()) {
+    Serial.println("[NOTIFY] DISCORD_WEBHOOK_URL not set in secrets.h -> Discord notifications off");
+    return;
+  }
+  queue = xQueueCreate(QUEUE_LEN, sizeof(Msg));
+#ifndef PIO_UNIT_TESTING
+  xTaskCreatePinnedToCore(task, "notify", 10240, nullptr, 1, nullptr, 0);
+#endif
+  post("🟢 ParallaxSense gateway เริ่มทำงาน (สาเหตุที่บูต: %s)", resetReasonText());
+}
+}  // namespace notify
 
 // ---------------- Wi-Fi + MQTT ----------------
 WiFiClient   net;
@@ -409,6 +794,8 @@ void publishShadow() {
   j.num("gw_motion", motionRecent(millis()) ? 1 : 0, 0);
   j.num("gw_present", alert.present ? 1 : 0, 0);
   j.num("gw_flag", alert.flagUp ? 1 : 0, 0);
+  j.num("gw_stop", estop::stopped ? 1 : 0, 0);
+  j.num("gw_cal", estop::calibrating ? 1 : 0, 0);
   if (ai.seen) {
     bool aiOk = aiFresh(millis());
     j.num("ai_online", aiOk ? 1 : 0, 0);
@@ -443,10 +830,11 @@ void publishShadow() {
   }
   j.raw("}}");
 
-  Serial.printf("[US] raw=%.1fcm median=%.1fcm ok=%lu fail=%lu | PIR=%d motions=%lu | present=%d close=%d slouch=%d ai=%s flag=%s\n",
+  Serial.printf("[US] raw=%.1fcm median=%.1fcm ok=%lu fail=%lu | PIR=%d motions=%lu | present=%d close=%d slouch=%d ai=%s flag=%s%s\n",
                 lastRawCm, dist, (unsigned long)ultraOk, (unsigned long)ultraFail, (int)pirLevel,
                 (unsigned long)pirRises, alert.present, alert.tooClose, alert.slouch,
-                !aiFresh(millis()) ? "off" : (ai.bad ? "BAD" : "ok"), alert.flagUp ? "UP" : "down");
+                !aiFresh(millis()) ? "off" : (ai.bad ? "BAD" : "ok"), alert.flagUp ? "UP" : "down",
+                estop::calibrating ? " [CALIBRATING]" : (estop::stopped ? " [STOPPED]" : ""));
   ultraOk = ultraFail = 0;
 
   if (!mqtt.connected()) {
@@ -470,8 +858,12 @@ void setup() {
   pinMode(PIN_PIR, INPUT_PULLDOWN);  // ยังไม่ต่อ PIR -> อ่านได้ LOW ไม่ลอย
   attachInterrupt(digitalPinToInterrupt(PIN_PIR), onPir, RISING);
   servo::begin();
+  estop::begin();
+  Serial.printf("[STOP] button on GPIO%d: press = stop, press again = resume, hold 3 s = calibrate nodes\n",
+                PIN_STOP_BTN);
 
   rxQueue = xQueueCreate(32, sizeof(RxItem));
+  notify::begin();  // ข้อความบูตเข้าคิวไว้ก่อน task จะส่งเมื่อ Wi-Fi ต่อได้
   connectWiFi();
 
   if (esp_now_init() != ESP_OK) {
@@ -495,12 +887,14 @@ void loop() {
   while (xQueueReceive(rxQueue, &it, 0) == pdTRUE) handlePacket(it);
 
   uint32_t now = millis();
+  estop::update(now);  // ก่อน updateAlert: กดหยุดแล้วรอบนี้ต้องไม่ยกธง
   if (now - lastUltraMs >= ULTRA_PERIOD_MS) {
     lastUltraMs = now;
     sampleUltrasonic();
     pollPir(now);
     updateAlert(now);
   }
+  notify::check(now);
   servo::idle();
 
   ensureMqtt();

@@ -33,3 +33,22 @@ typedef struct __attribute__((packed)) {
 } NodePacket;
 
 static_assert(sizeof(NodePacket) <= 250, "ESP-NOW payload must be <= 250 bytes");
+
+// ---------------- คำสั่งจาก gateway -> sensor node (ESP-NOW ทิศกลับ) ----------------
+// gateway จำ MAC ของ node จาก packet ที่ได้รับ แล้วส่งคำสั่งกลับ (เช่นกดปุ่มค้างที่ gateway = calibrate ทุก node)
+// ขนาดไม่เท่ากับ NodePacket จึงแยกชนิดข้อความได้จากความยาว + magic
+#define CMD_VERSION 1
+#define CMD_MAGIC   0xC5
+
+enum CommandId : uint8_t {
+  CMD_CALIBRATE = 1,  // ตั้งท่านั่งตรงปัจจุบันเป็น 0° (เหมือนกดปุ่ม BOOT ที่ node)
+};
+
+typedef struct __attribute__((packed)) {
+  uint8_t  version;  // = CMD_VERSION
+  uint8_t  magic;    // = CMD_MAGIC
+  uint8_t  cmd;      // CommandId
+  uint32_t cmd_id;   // ต่างกันทุกครั้งที่สั่ง; gateway ส่งซ้ำหลายรอบกันหล่น node ทำครั้งเดียวต่อ cmd_id
+} GatewayCommand;
+
+static_assert(sizeof(GatewayCommand) != sizeof(NodePacket), "message types are told apart by length");

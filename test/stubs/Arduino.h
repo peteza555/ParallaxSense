@@ -3,6 +3,8 @@
 #include <stddef.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdarg.h>
+#include <stdint.h>
 #include <ctype.h>
 #include <math.h>
 #include <string>
@@ -28,8 +30,13 @@ uint32_t analogReadMilliVolts(uint8_t); int digitalRead(uint8_t);
 #define constrain(amt,low,high) ((amt)<(low)?(low):((amt)>(high)?(high):(amt)))
 #define IRAM_ATTR
 #define INPUT_PULLDOWN 9
+#define INPUT_PULLUP 5
+#define FALLING 2
 #define CHANGE 3
 #define RISING 1
 #define digitalPinToInterrupt(p) (p)
 void attachInterrupt(uint8_t, void (*)(void), int);
 uint32_t ledcSetup(uint8_t, uint32_t, uint8_t); void ledcAttachPin(uint8_t, uint8_t); void ledcWrite(uint8_t, uint32_t);
+typedef enum { ESP_RST_UNKNOWN, ESP_RST_POWERON, ESP_RST_EXT, ESP_RST_SW, ESP_RST_PANIC, ESP_RST_INT_WDT,
+  ESP_RST_TASK_WDT, ESP_RST_WDT, ESP_RST_DEEPSLEEP, ESP_RST_BROWNOUT, ESP_RST_SDIO } esp_reset_reason_t;
+esp_reset_reason_t esp_reset_reason();

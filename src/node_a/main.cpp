@@ -242,6 +242,7 @@ const int      MAX_TRIES    = 5;
 float bias[3] = {0, 0, 0};                      // deg/s
 float R[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};  // หมุนทิศ gravity ตอนนั่งตรง -> +Z
 volatile bool requested = false;
+volatile bool fromGateway = false;  // สั่งมาจากปุ่มที่ gateway (กดค้าง 3 s)
 volatile uint32_t lastPressMs = 0;
 
 void IRAM_ATTR onButton() {
@@ -377,6 +378,26 @@ void onSent(const uint8_t *mac, esp_now_send_status_t status) {
   }
 }
 
+// คำสั่งจาก gateway (ทิศกลับของ ESP-NOW): รับเฉพาะจาก GATEWAY_MAC แล้วแค่ตั้ง flag ให้ loop ทำต่อ
+static volatile uint32_t lastCmdId = 0;
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  const uint8_t *mac = info->src_addr;
+#else
+void onRecv(const uint8_t *mac, const uint8_t *data, int len) {
+#endif
+  if (len != (int)sizeof(GatewayCommand) || memcmp(mac, gatewayMac, 6) != 0) return;
+  GatewayCommand c;
+  memcpy(&c, data, sizeof(c));
+  if (c.version != CMD_VERSION || c.magic != CMD_MAGIC || c.cmd_id == lastCmdId) return;  // ส่งซ้ำ = ทำครั้งเดียว
+  lastCmdId = c.cmd_id;
+  if (c.cmd == CMD_CALIBRATE) {
+    calib::fromGateway = true;
+    calib::requested   = true;
+  }
+}
+
 // ESP-NOW ต้องอยู่ channel เดียวกับ Wi-Fi ที่ gateway ต่ออยู่ จึงสแกนหา channel ของ hotspot
 bool tuneToGatewayChannel() {
   Serial.printf("[NOW] scanning for \"%s\" ...\n", WIFI_SSID);
@@ -404,6 +425,7 @@ bool tuneToGatewayChannel() {
 bool setupEspNow() {
   if (esp_now_init() != ESP_OK) return false;
   esp_now_register_send_cb(onSent);
+  esp_now_register_recv_cb(onRecv);
   esp_now_peer_info_t peer = {};
   memcpy(peer.peer_addr, gatewayMac, 6);
   peer.channel = 0;  // 0 = ใช้ channel ปัจจุบันของ interface
@@ -455,6 +477,10 @@ void loop() {
 
   if (calib::requested) {  // กดปุ่ม BOOT -> ISR ตั้ง flag ไว้ มาทำงานหนักตรงนี้
     calib::requested = false;
+    if (calib::fromGateway) {
+      calib::fromGateway = false;
+      Serial.println("[CAL] requested by gateway button");
+    }
     calib::run();
     lastImuUs = micros();
   }

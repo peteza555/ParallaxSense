@@ -18,7 +18,8 @@ void delayMicroseconds(uint32_t) {}
 void pinMode(int, int) {}
 void digitalWrite(int, int) {}
 static int fake_pir = 0;
-int digitalRead(uint8_t) { return fake_pir; }
+static int fake_btn = HIGH;  // ปุ่มหยุดแบบ active-low: ปล่อย = HIGH
+int digitalRead(uint8_t pin) { return pin == PIN_STOP_BTN ? fake_btn : fake_pir; }
 uint32_t analogReadMilliVolts(uint8_t) { return 0; }
 static unsigned long fake_echo_us = 2900;  // 2900 us / 58 = 50 cm
 unsigned long pulseIn(int, int, unsigned long) { return fake_echo_us; }
@@ -35,18 +36,30 @@ void HwSerial::println(const char *) {}
 EspClass ESP;
 void EspClass::restart() {}
 
-static std::deque<RxItem> q;
-QueueHandle_t xQueueCreate(int, int) { return (void *)1; }
-BaseType_t xQueueSend(QueueHandle_t, const void *p, int) {
-  q.push_back(*(const RxItem *)p);
+// queue ปลอม: แยกตาม handle (rxQueue ของ ESP-NOW กับ queue ของการแจ้งเตือน) เก็บเป็น byte ตามขนาด item
+struct FakeQueue {
+  int size;
+  std::deque<std::vector<uint8_t>> items;
+};
+static std::vector<FakeQueue> queues;
+static FakeQueue &fq(QueueHandle_t h) { return queues[(intptr_t)h - 1]; }
+QueueHandle_t xQueueCreate(int, int size) {
+  queues.push_back({size, {}});
+  return (QueueHandle_t)(intptr_t)queues.size();
+}
+BaseType_t xQueueSend(QueueHandle_t h, const void *p, int) {
+  FakeQueue &q = fq(h);
+  q.items.emplace_back((const uint8_t *)p, (const uint8_t *)p + q.size);
   return 1;
 }
-BaseType_t xQueueReceive(QueueHandle_t, void *p, int) {
-  if (q.empty()) return 0;
-  *(RxItem *)p = q.front();
-  q.pop_front();
+BaseType_t xQueueReceive(QueueHandle_t h, void *p, int) {
+  FakeQueue &q = fq(h);
+  if (q.items.empty()) return 0;
+  memcpy(p, q.items.front().data(), q.size);
+  q.items.pop_front();
   return 1;
 }
+esp_reset_reason_t esp_reset_reason() { return ESP_RST_POWERON; }
 
 WiFiClass WiFi;
 void WiFiClass::mode(int) {}
@@ -65,6 +78,28 @@ int32_t WiFiClass::channel() { return 6; }
 int8_t WiFiClass::RSSI() { return -50; }
 esp_err_t esp_now_init() { return 0; }
 esp_err_t esp_now_register_recv_cb(esp_now_recv_cb_t) { return 0; }
+static std::vector<std::string> peers;  // MAC ที่ add_peer แล้ว (เก็บเป็น 6 byte)
+bool esp_now_is_peer_exist(const uint8_t *m) {
+  for (const auto &p : peers)
+    if (memcmp(p.data(), m, 6) == 0) return true;
+  return false;
+}
+esp_err_t esp_now_add_peer(const esp_now_peer_info_t *p) {
+  peers.emplace_back((const char *)p->peer_addr, 6);
+  return 0;
+}
+struct SentCmd {
+  uint8_t        mac[6];
+  GatewayCommand c;
+};
+static std::vector<SentCmd> sentCmds;
+esp_err_t esp_now_send(const uint8_t *mac, const uint8_t *data, size_t len) {
+  SentCmd s = {};
+  memcpy(s.mac, mac, 6);
+  if (len == sizeof(GatewayCommand)) memcpy(&s.c, data, len);
+  sentCmds.push_back(s);
+  return 0;
+}
 
 static std::vector<std::string> published;
 PubSubClient::PubSubClient(WiFiClient &) {}
@@ -98,6 +133,19 @@ static void mqttIn(const char *topic, const char *payload) {
 
 // ---------------- helpers ----------------
 static bool has(const std::string &s, const char *needle) { return s.find(needle) != std::string::npos; }
+
+// ดึงข้อความแจ้งเตือนที่รอส่ง Discord ออกมาทั้งหมด
+static std::vector<std::string> drainNotify() {
+  std::vector<std::string> out;
+  notify::Msg m;
+  while (xQueueReceive(notify::queue, &m, 0) == pdTRUE) out.push_back(m.text);
+  return out;
+}
+static int countHas(const std::vector<std::string> &v, const char *needle) {
+  int n = 0;
+  for (const auto &s : v) n += has(s, needle);
+  return n;
+}
 
 static void sendPkt(uint32_t seq, uint8_t flags, uint8_t version = PACKET_VERSION, float pitch = -23.45f) {
   NodePacket p = {};
@@ -133,8 +181,14 @@ void test_boot_publishes_gateway_fields_only() {
     loop();
   }
   TEST_ASSERT_EQUAL_STRING(
-      "{\"data\":{\"gw_dist_cm\":50.0,\"gw_uptime_s\":1,\"gw_motion\":0,\"gw_present\":1,\"gw_flag\":0}}",
+      "{\"data\":{\"gw_dist_cm\":50.0,\"gw_uptime_s\":1,\"gw_motion\":0,\"gw_present\":1,\"gw_flag\":0,\"gw_stop\":0,\"gw_cal\":0}}",
       publishAt(1000).c_str());
+}
+
+void test_boot_queues_discord_message() {
+  auto msgs = drainNotify();
+  TEST_ASSERT_EQUAL_INT(1, (int)msgs.size());
+  TEST_ASSERT_TRUE_MESSAGE(has(msgs[0], "gateway เริ่มทำงาน (สาเหตุที่บูต: เสียบไฟ)"), msgs[0].c_str());
 }
 
 void test_pdr_counts_gaps_and_ignores_duplicates() {
@@ -297,9 +351,166 @@ void test_ai_ignores_malformed_and_other_topics() {
   TEST_ASSERT_EQUAL_UINT32(badN + 2, ai.badMsgs);
 }
 
+// ---------------- ปุ่มหยุด (manual stop) + calibrate จาก gateway ----------------
+static void tick(uint32_t t, float pitch) { runFor(t, t, pitch); }
+
+void test_stop_button_lowers_flag_and_blocks_alert() {
+  uint32_t t0 = fake_ms + 100;
+  runFor(t0, t0 + 6000, -23.45f);  // ก้มนานเกิน 5 s -> ธงขึ้น
+  TEST_ASSERT_TRUE(alert.flagUp);
+  fake_btn = LOW;  // กด
+  tick(t0 + 6100, -23.45f);
+  TEST_ASSERT_TRUE(estop::stopped);
+  TEST_ASSERT_FALSE(alert.flagUp);
+  TEST_ASSERT_EQUAL_INT(SERVO_DOWN_DEG, servo::angle);
+  fake_btn = HIGH;  // ปล่อย -> ยังหยุดอยู่ ถึงจะยังก้มต่อ
+  runFor(t0 + 6200, t0 + 13000, -23.45f);
+  TEST_ASSERT_TRUE(estop::stopped);
+  TEST_ASSERT_FALSE(alert.flagUp);
+  TEST_ASSERT_EQUAL_UINT32(0, servo_duty);  // ลงแล้วตัด PWM
+  TEST_ASSERT_TRUE_MESSAGE(has(published.back(), "\"gw_flag\":0,\"gw_stop\":1,\"gw_cal\":0"), published.back().c_str());
+}
+
+void test_short_press_resumes_and_needs_5s_again() {
+  uint32_t t0 = fake_ms + 100;
+  fake_btn = LOW;
+  tick(t0, -23.45f);
+  fake_btn = HIGH;
+  tick(t0 + 100, -23.45f);
+  TEST_ASSERT_FALSE(estop::stopped);
+  runFor(t0 + 200, t0 + 4000, -23.45f);  // เริ่มนับใหม่ ยังไม่ครบ 5 s
+  TEST_ASSERT_FALSE(alert.flagUp);
+  runFor(t0 + 4100, t0 + 5500, -23.45f);
+  TEST_ASSERT_TRUE(alert.flagUp);
+}
+
+void test_hold_3s_calibrates_all_nodes_then_resumes() {
+  sentCmds.clear();
+  uint32_t t0 = fake_ms + 100;
+  fake_btn = LOW;
+  runFor(t0, t0 + 2900, -23.45f);
+  TEST_ASSERT_TRUE(estop::stopped);  // หยุดตั้งแต่กดลง
+  TEST_ASSERT_FALSE(estop::calibrating);
+  TEST_ASSERT_EQUAL_UINT32(0, sentCmds.size());
+  runFor(t0 + 3000, t0 + 3500, -23.45f);  // ครบ 3 s
+  TEST_ASSERT_TRUE(estop::calibrating);
+  TEST_ASSERT_EQUAL_UINT32(estop::CMD_REPEATS, sentCmds.size());  // node A คือ peer ตัวเดียว
+  const uint8_t macA[6] = {1, 2, 3, 4, 5, 6};
+  for (const auto &s : sentCmds) {
+    TEST_ASSERT_EQUAL_MEMORY(macA, s.mac, 6);
+    TEST_ASSERT_EQUAL_UINT8(CMD_VERSION, s.c.version);
+    TEST_ASSERT_EQUAL_UINT8(CMD_MAGIC, s.c.magic);
+    TEST_ASSERT_EQUAL_UINT8(CMD_CALIBRATE, s.c.cmd);
+    TEST_ASSERT_EQUAL_UINT32(sentCmds[0].c.cmd_id, s.c.cmd_id);  // ส่งซ้ำด้วย id เดิม
+  }
+  TEST_ASSERT_NOT_EQUAL(0, sentCmds[0].c.cmd_id);
+  fake_btn = HIGH;  // ปล่อยระหว่าง calibrate: ยังหยุด รอจนครบเวลา
+  runFor(t0 + 3600, t0 + 7900, 0);
+  TEST_ASSERT_TRUE(estop::stopped);
+  TEST_ASSERT_TRUE_MESSAGE(has(published.back(), "\"gw_stop\":1,\"gw_cal\":1"), published.back().c_str());
+  runFor(t0 + 8000, t0 + 8100, 0);  // ครบ CAL_PAUSE_MS -> กลับมาทำงานเอง
+  TEST_ASSERT_FALSE(estop::stopped);
+  TEST_ASSERT_FALSE(estop::calibrating);
+  TEST_ASSERT_EQUAL_UINT32(estop::CMD_REPEATS, sentCmds.size());
+}
+
+void test_isr_catches_quick_tap_and_ignores_release_bounce() {
+  uint32_t t = fake_ms + 100;
+  fake_btn = HIGH;  // แตะเร็วมาก: loop อ่านระดับตอนปล่อยแล้ว เหลือแค่ขอบจาก ISR
+  fake_ms = t;      estop::onEdge(); loop();
+  TEST_ASSERT_TRUE(estop::stopped);
+  fake_ms = t + 50; loop();            // ปล่อย
+  fake_ms = t + 55; estop::onEdge();   // หน้าสัมผัสเด้งตอนปล่อย ไม่ใช่การกดใหม่
+  fake_ms = t + 100; loop();
+  fake_ms = t + 200; loop();
+  TEST_ASSERT_TRUE(estop::stopped);
+  fake_ms = t + 300; estop::onEdge(); loop();  // แตะจริงอีกครั้ง -> กลับมาทำงาน
+  fake_ms = t + 400; loop();
+  TEST_ASSERT_FALSE(estop::stopped);
+}
+
+// ---------------- แจ้งเตือน Discord ----------------
+void test_notify_json_escape() {
+  char out[64];
+  notify::jsonEscape("a\"b\\c\nd\x01", out, sizeof(out));
+  TEST_ASSERT_EQUAL_STRING("a\\\"b\\\\c\\nd\\u0001", out);
+  notify::jsonEscape("ก้ม 26°", out, sizeof(out));  // UTF-8 ผ่านตรง ๆ
+  TEST_ASSERT_EQUAL_STRING("ก้ม 26°", out);
+}
+
+void test_notify_flag_with_reason_once_per_minute() {
+  drainNotify();
+  notify::flagMsgSent = false;  // ไม่สนธงจาก test ก่อน ๆ
+  uint32_t t0 = fake_ms + 100;
+  runFor(t0, t0 + 6000, -23.45f);
+  TEST_ASSERT_TRUE(alert.flagUp);
+  auto msgs = drainNotify();
+  TEST_ASSERT_EQUAL_INT(1, countHas(msgs, "ธงเตือนขึ้นแล้ว"));
+  TEST_ASSERT_EQUAL_INT(1, countHas(msgs, "ก้ม/เงย -23° (เกิน 20°)"));
+  runFor(t0 + 6100, t0 + 7000, 2.0f);  // นั่งตรง ธงลง
+  runFor(t0 + 7100, t0 + 13000, -23.45f);  // ก้มอีกภายใน 1 นาที -> ธงขึ้นแต่ไม่แจ้งซ้ำ
+  TEST_ASSERT_TRUE(alert.flagUp);
+  TEST_ASSERT_EQUAL_INT(0, countHas(drainNotify(), "ธงเตือนขึ้นแล้ว"));
+  runFor(t0 + 13100, t0 + 14000, 2.0f);
+  runFor(t0 + 60000, t0 + 66000, -23.45f);  // เกิน 1 นาทีแล้ว -> แจ้งได้อีก
+  TEST_ASSERT_EQUAL_INT(1, countHas(drainNotify(), "ธงเตือนขึ้นแล้ว"));
+  runFor(t0 + 66100, t0 + 67000, 2.0f);
+}
+
+void test_notify_node_offline_after_15s_then_back() {
+  drainNotify();
+  uint32_t t0 = fake_ms + 100;
+  runFor(t0, t0 + 14000, 0, false);  // เงียบ 14 s: dashboard เห็น offline แล้ว แต่ยังไม่แจ้ง (เผื่อ calibrate)
+  TEST_ASSERT_EQUAL_INT(0, countHas(drainNotify(), "ขาดการเชื่อมต่อ"));
+  runFor(t0 + 14100, t0 + 16000, 0, false);
+  auto msgs = drainNotify();
+  TEST_ASSERT_EQUAL_INT(1, countHas(msgs, "Node A (คอ) ขาดการเชื่อมต่อ"));
+  runFor(t0 + 16100, t0 + 19000, 0);  // ส่งข้อมูลกลับมา นิ่ง 2 s -> แจ้งว่ากลับมาแล้ว
+  msgs = drainNotify();
+  TEST_ASSERT_EQUAL_INT(1, countHas(msgs, "Node A (คอ) เชื่อมต่อแล้ว"));
+  TEST_ASSERT_EQUAL_INT(0, countHas(msgs, "ขาดการเชื่อมต่อ"));
+}
+
+void test_notify_stop_only_after_state_settles() {
+  drainNotify();
+  uint32_t t0 = fake_ms + 100;
+  fake_btn = LOW;  tick(t0, 0);         // กดหยุด
+  fake_btn = HIGH; tick(t0 + 100, 0);
+  fake_btn = LOW;  tick(t0 + 500, 0);   // กดทำงานต่อภายใน 1 s
+  fake_btn = HIGH; tick(t0 + 600, 0);
+  TEST_ASSERT_FALSE(estop::stopped);
+  runFor(t0 + 700, t0 + 4000, 0);
+  TEST_ASSERT_EQUAL_INT(0, (int)drainNotify().size());  // กดเล่นไปมาไม่ส่งรัว
+  fake_btn = LOW;  tick(t0 + 4100, 0);
+  fake_btn = HIGH; tick(t0 + 4200, 0);
+  runFor(t0 + 4300, t0 + 6000, 0);
+  TEST_ASSERT_EQUAL_INT(0, countHas(drainNotify(), "ระบบหยุด"));  // ยังไม่ครบ 2 s
+  runFor(t0 + 6100, t0 + 6500, 0);
+  TEST_ASSERT_EQUAL_INT(1, countHas(drainNotify(), "ระบบหยุดด้วยปุ่ม"));
+  fake_btn = LOW;  tick(t0 + 7000, 0);
+  fake_btn = HIGH; tick(t0 + 7100, 0);
+  runFor(t0 + 7200, t0 + 9500, 0);
+  TEST_ASSERT_EQUAL_INT(1, countHas(drainNotify(), "กลับมาทำงานแล้ว"));
+}
+
+void test_notify_calibrate_message() {
+  drainNotify();
+  uint32_t t0 = fake_ms + 100;
+  fake_btn = LOW;
+  runFor(t0, t0 + 3100, 0);
+  fake_btn = HIGH;
+  runFor(t0 + 3200, t0 + 11000, 0);
+  auto msgs = drainNotify();
+  TEST_ASSERT_EQUAL_INT(1, countHas(msgs, "สั่ง calibrate ทุก node"));
+  TEST_ASSERT_EQUAL_INT(1, countHas(msgs, "ระบบหยุดด้วยปุ่ม"));
+  TEST_ASSERT_EQUAL_INT(1, countHas(msgs, "กลับมาทำงานแล้ว"));
+  TEST_ASSERT_FALSE(estop::stopped);
+}
+
 int main(int, char **) {
   UNITY_BEGIN();
   RUN_TEST(test_boot_publishes_gateway_fields_only);
+  RUN_TEST(test_boot_queues_discord_message);
   RUN_TEST(test_pdr_counts_gaps_and_ignores_duplicates);
   RUN_TEST(test_node_goes_offline_after_timeout);
   RUN_TEST(test_rejects_wrong_packet_version);
@@ -314,5 +525,14 @@ int main(int, char **) {
   RUN_TEST(test_subscribes_to_ai_topic_on_connect);
   RUN_TEST(test_ai_bad_raises_flag_then_ignored_when_stale);
   RUN_TEST(test_ai_ignores_malformed_and_other_topics);
+  RUN_TEST(test_stop_button_lowers_flag_and_blocks_alert);
+  RUN_TEST(test_short_press_resumes_and_needs_5s_again);
+  RUN_TEST(test_hold_3s_calibrates_all_nodes_then_resumes);
+  RUN_TEST(test_isr_catches_quick_tap_and_ignores_release_bounce);
+  RUN_TEST(test_notify_json_escape);
+  RUN_TEST(test_notify_flag_with_reason_once_per_minute);
+  RUN_TEST(test_notify_node_offline_after_15s_then_back);
+  RUN_TEST(test_notify_stop_only_after_state_settles);
+  RUN_TEST(test_notify_calibrate_message);
   return UNITY_END();
 }

@@ -5,4 +5,5 @@
 #define NETPIE_CLIENT_ID "test-client"
 #define NETPIE_TOKEN     "test-token"
 #define NETPIE_SECRET    "test-secret"
+#define DISCORD_WEBHOOK_URL "https://discord.invalid/api/webhooks/test"
 #define GATEWAY_MAC      {0x00, 0x00, 0x00, 0x00, 0x00, 0x00}

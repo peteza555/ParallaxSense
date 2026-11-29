@@ -71,11 +71,24 @@ MPU6050 ให้ทั้ง accelerometer และ gyroscope สำหรั�
 | PIR HC-SR501 | OUT | D27 (OUT เป็น 3.3V ต่อตรงได้) — jumper ที่ H, หมุน Time ไปน้อยสุด |
 | Servo SG90 | แดง / น้ำตาล | VIN / GND |
 | Servo SG90 | ส้ม (สัญญาณ) | D26 |
+| ปุ่มหยุด (โมดูลปุ่ม 3 ขา) | VCC / GND | 3V3 (ห้าม VIN) / GND |
+| ปุ่มหยุด (โมดูลปุ่ม 3 ขา) | OUT | D25 — ไม่ต้องใส่ R (โมดูลมี pull-up อยู่แล้ว) |
 
 ถ้า ESP32 รีเซ็ตตอน servo หมุน (ไฟ USB ตก) ให้ใส่ตัวเก็บประจุ 470-1000 µF คร่อม VIN-GND ใกล้ servo
 
 ธงจะยกขึ้นเมื่อ **มีคนอยู่** (PIR เห็นการเคลื่อนไหวภายใน 30 s, ultrasonic < 120 cm หรือ AI เห็นคน) และ
 **ก้ม/เงยเกิน 20°**, **ใกล้จอ < 40 cm** หรือ **AI จากกล้องบอกว่าท่าไม่ดี** ต่อเนื่อง 5 วินาที — ปรับค่าได้ที่ต้น `src/gateway/main.cpp`
+
+**ปุ่มหยุดที่ gateway** (ทำตามข้อ 4.3 ของโจทย์: ชิ้นส่วนที่ขยับต้องหยุดได้ — มีทั้ง manual stop และ timeout ตัด PWM servo หลัง 0.7 s)
+
+| การกด | ผล |
+|---|---|
+| กดลง ตอนทำงานปกติ | หยุดทันที: ธงลง ตัด PWM servo ไม่ยกธงอีก, LED บนบอร์ด (D2) ติดค้าง, `gw_stop=1` |
+| กดสั้น ตอนหยุดอยู่ | ทำงานต่อ (เริ่มนับ 5 วินาทีใหม่) |
+| กดค้าง 3 วินาที | ส่งคำสั่ง calibrate ไป Node A/B ทาง ESP-NOW (นั่งตัวตรงนิ่ง ๆ) LED กระพริบ `gw_cal=1` แล้วทำงานต่อเองหลัง 5 วินาที |
+
+gateway จำ MAC ของแต่ละ node จาก packet ที่รับ แล้วส่ง `GatewayCommand` (ใน `include/packet.h`) กลับไป
+node รับเฉพาะจาก `GATEWAY_MAC` และทำครั้งเดียวต่อ `cmd_id` (gateway ส่งซ้ำ 3 รอบกันหล่น) — ปุ่ม BOOT ที่ node ยังใช้ calibrate ได้เหมือนเดิม
 
 ## ตั้งค่า NETPIE2020
 
@@ -84,7 +97,25 @@ MPU6050 ให้ทั้ง accelerometer และ gyroscope สำหรั�
 3. แท็บ **Schema** → วางเนื้อหา `netpie/device_schema.json` แล้ว Save
 4. **Freeboard** → เพิ่ม datasource เป็น device นี้ → เพิ่ม widget:
    Gauge `a_pitch`, Gauge `gw_dist_cm`, Text `a_lux`, Text `a_pdr`, Indicator `a_online`,
-   Indicator `gw_present` (มีคน), Indicator `gw_flag` (ธงเตือน)
+   Indicator `gw_present` (มีคน), Indicator `gw_flag` (ธงเตือน), Indicator `gw_stop` (กดหยุดอยู่), Indicator `gw_cal` (กำลัง calibrate)
+
+## แจ้งเตือน Discord (M6)
+
+1. Discord → ห้องที่จะให้แจ้ง → **Edit Channel → Integrations → Webhooks → New Webhook → Copy Webhook URL**
+2. ใส่ใน `include/secrets.h` → `#define DISCORD_WEBHOOK_URL "https://discord.com/api/webhooks/..."` (ห้าม commit; ปล่อย `""` = ปิด)
+
+gateway ส่งเองผ่าน HTTPS (ตรวจ cert ด้วย root CA ของ Google Trust Services ที่ฝังใน firmware) ใน FreeRTOS task แยก
+loop แค่ใส่ข้อความลง queue จึงไม่สะดุดตอนต่อ TLS (~3 วินาทีต่อข้อความ) ถ้าเน็ตหลุดจะรอแล้วส่งต่อ ลองซ้ำ 3 ครั้งถ้า Discord ตอบ error
+
+| เหตุการณ์ | เงื่อนไขกันข้อความรัว |
+|---|---|
+| 🟢 gateway เริ่มทำงาน + สาเหตุที่บูต (เสียบไฟ / ไฟตก brownout / crash / watchdog) | ครั้งเดียวตอนบูต |
+| ⚠️ ธงเตือนขึ้น พร้อมสาเหตุ (ก้มกี่องศา / ใกล้จอกี่ cm / AI) | ไม่เกิน 1 ครั้งต่อนาที |
+| ⏸️ หยุดด้วยปุ่ม / ▶️ กลับมาทำงาน | สถานะต้องนิ่ง 2 วินาที (กดเล่นไปมาไม่ส่ง) |
+| 🎯 สั่ง calibrate ทุก node | ทุกครั้งที่กดค้าง 3 วินาที |
+| 🔌 node ขาดการเชื่อมต่อ / ✅ เชื่อมต่อแล้ว | หลุดต้องเงียบ 15 วินาที, กลับมาต้องนิ่ง 2 วินาที |
+
+Serial จะขึ้น `[NOTIFY] Discord OK (HTTP 204 ...)` เมื่อส่งสำเร็จ
 
 ## Upload
 
