@@ -4,6 +4,8 @@
 Node A (ESP32: MPU6050 + BH1750) --ESP-NOW--> Gateway (ESP32: HC-SR04 + PIR + servo ธง) --MQTT--> NETPIE2020 --> Freeboard dashboard
 ```
 
+> สรุประบบทั้งหมด + เทียบเกณฑ์: [docs/SYSTEM_SUMMARY.md](docs/SYSTEM_SUMMARY.md) · test case และผลทดสอบ: [docs/TEST_PLAN.md](docs/TEST_PLAN.md)
+
 ## โครงสร้าง
 
 | Path | ทำอะไร |

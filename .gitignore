@@ -15,3 +15,6 @@ __pycache__/
 ai/model/*.task
 ai/model/*.joblib
 ai/model/metrics.json
+
+# AI: รอบเก็บข้อมูลที่ยกเลิก (ย้ายออกจาก ai/data/ เพื่อไม่ให้ train ใช้ เก็บไว้เผื่อกู้คืน)
+ai/_excluded/
