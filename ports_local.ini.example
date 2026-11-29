@@ -1,0 +1,16 @@
+; พอร์ตของแต่ละบอร์ดบนเครื่องนี้ — copy เป็น ports_local.ini (อยู่ใน .gitignore) แล้วแก้เลข COM
+; ดูเลขพอร์ต:  pio device list   หรือเสียบทีละบอร์ดแล้วดูว่าพอร์ตไหนโผล่มา
+; เสียบบอร์ดเข้าช่อง USB อื่น / ผ่าน hub คนละช่อง เลข COM อาจเปลี่ยน -> แก้ที่นี่
+; macOS/Linux ใช้เช่น /dev/cu.usbserial-0001
+
+[env:gateway]
+upload_port = COM7
+monitor_port = COM7
+
+[env:node_a]
+upload_port = COM3
+monitor_port = COM3
+
+[env:node_b]
+upload_port = COM4
+monitor_port = COM4

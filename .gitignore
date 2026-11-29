@@ -18,3 +18,6 @@ ai/model/metrics.json
 
 # AI: รอบเก็บข้อมูลที่ยกเลิก (ย้ายออกจาก ai/data/ เพื่อไม่ให้ train ใช้ เก็บไว้เผื่อกู้คืน)
 ai/_excluded/
+
+# พอร์ต COM ของแต่ละเครื่อง (ดู ports_local.ini.example)
+ports_local.ini
