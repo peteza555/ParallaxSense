@@ -64,6 +64,9 @@ static const uint32_t MQTT_RETRY_MS       = 5000;
 static const char    *MQTT_HOST           = "mqtt.netpie.io";
 static const uint16_t MQTT_PORT           = 8883;   // MQTT over TLS ของ NETPIE + ตรวจ cert (E5); 1883 = ไม่เข้ารหัส
 static const char    *TOPIC_SHADOW        = "@shadow/data/update";
+static const char    *TOPIC_BATCH         = "@shadow/batch/update";          // ส่งข้อมูลย้อนหลัง (E4)
+static const char    *TOPIC_PRIVATE       = "@private/#";                    // คำตอบของ NETPIE ถึง device นี้
+static const char    *TOPIC_BATCH_RESP    = "@private/shadow/batch/update";  // = ACK ของ batch (ขึ้นต้นด้วย)
 static const char    *TOPIC_AI            = "@msg/ai";  // ผลจาก ai/posture_ai.py บน laptop (device อื่นใน Group เดียวกัน)
 // ลิงก์ตรงกับ laptop ใน hotspot เดียวกัน (UDP) ไม่ต้องผ่าน cloud ไม่ต้องมี device NETPIE ของ laptop
 static const uint16_t LOCAL_TX_PORT       = 4210;   // gateway broadcast ข้อมูลทั้งหมดทุก 1 s -> dashboard
@@ -89,6 +92,15 @@ struct RxItem {
 };
 static QueueHandle_t     rxQueue;
 static volatile uint32_t rxDropped = 0, rxBadLen = 0;
+static volatile uint32_t ackedCmdId[MAX_NODES + 1] = {};  // E4: cmd_id ล่าสุดที่ node แต่ละตัวตอบ ACK แล้ว
+
+// ACK ของคำสั่ง (E4): แค่จด cmd_id ไว้ estop::update เป็นคนดูว่าใครตอบแล้ว
+static void onAck(const uint8_t *data) {
+  CommandAck a;
+  memcpy(&a, data, sizeof(a));
+  if (a.version == CMD_VERSION && a.magic == ACK_MAGIC && a.node_id >= 1 && a.node_id <= MAX_NODES)
+    ackedCmdId[a.node_id] = a.cmd_id;
+}
 
 // callback รันใน Wi-Fi task: แค่ copy ลง queue แล้วจบ ห้ามทำงานหนักหรือ print ในนี้
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
@@ -99,6 +111,10 @@ void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
 void onRecv(const uint8_t *mac, const uint8_t *data, int len) {
   int8_t rssi = 0;
 #endif
+  if (len == (int)sizeof(CommandAck)) {
+    onAck(data);
+    return;
+  }
   if (len != (int)sizeof(NodePacket)) {
     rxBadLen++;
     return;
@@ -338,16 +354,19 @@ namespace estop {
 const uint32_t DEBOUNCE_MS  = 30;
 const uint32_t HOLD_CAL_MS  = 3000;
 const uint32_t CAL_PAUSE_MS = 5000;  // node วัดนิ่ง ~2 s (+ส่งข้อมูลกลับมา) ระหว่างนี้ไม่เอาท่ามาตัดสิน
-const int      CMD_REPEATS  = 3;     // ส่งคำสั่งซ้ำกันหล่น node ทำครั้งเดียวต่อ cmd_id
-const uint32_t CMD_GAP_MS   = 150;
+// E4: ส่งคำสั่งแล้วรอ ACK ส่งซ้ำเฉพาะ node ที่ยังไม่ตอบ ทุก CMD_GAP_MS จนครบ CMD_MAX_TRIES (~2 s) แล้วรายงานว่าไม่ตอบ
+const int      CMD_MAX_TRIES = 8;
+const uint32_t CMD_GAP_MS    = 250;
 
 volatile bool     edge   = false;
 volatile uint32_t edgeMs = 0;
 bool     stopped = false, calibrating = false;
 bool     down = false, holdArmed = false, resumeOnRelease = false;
 uint32_t changeMs = 0, pressMs = 0, calStartMs = 0, lastCmdMs = 0, cmdId = 0;
-int      cmdLeft = 0;
-uint32_t presses = 0, cmdSent = 0, cmdFail = 0;
+uint8_t  pendingMask = 0;  // bit (1 << node_id) = ยังรอ ACK จาก node นั้น
+uint8_t  ackMask     = 0;  // node ที่ตอบ ACK คำสั่งล่าสุดแล้ว
+int      cmdTries    = 0;
+uint32_t presses = 0, cmdSent = 0, cmdFail = 0, cmdAcked = 0, cmdNoAck = 0;
 
 void IRAM_ATTR onEdge() {
   edgeMs = millis();
@@ -366,11 +385,10 @@ void begin() {
 void sendCalibrate() {
   GatewayCommand c = {CMD_VERSION, CMD_MAGIC, CMD_CALIBRATE, cmdId};
   for (int id = 1; id <= MAX_NODES; id++) {
-    const NodeState &n = nodes[id];
-    if (!n.peer) continue;
-    bool ok = esp_now_send(n.mac, (const uint8_t *)&c, sizeof(c)) == ESP_OK;
+    if (!(pendingMask & (1 << id))) continue;
+    bool ok = esp_now_send(nodes[id].mac, (const uint8_t *)&c, sizeof(c)) == ESP_OK;
     ok ? cmdSent++ : cmdFail++;
-    if (cmdLeft == CMD_REPEATS - 1)  // พิมพ์รอบแรกรอบเดียว
+    if (cmdTries == 1)  // พิมพ์รอบแรกรอบเดียว รอบส่งซ้ำดูจากบรรทัด ACK
       Serial.printf("[CAL] calibrate -> node %c %s\n", toupper(nodeTag(id)), ok ? "sent" : "SEND FAILED");
   }
 }
@@ -379,9 +397,41 @@ void startCalibration(uint32_t now) {
   calibrating = true;
   calStartMs  = now;
   cmdId       = now | 1;  // ไม่ซ้ำกับครั้งก่อน และไม่เป็น 0 (ค่าเริ่มต้นของ node)
-  cmdLeft     = CMD_REPEATS;
-  lastCmdMs   = now - CMD_GAP_MS;
+  cmdTries    = 0;
+  ackMask     = 0;
+  pendingMask = 0;
+  for (int id = 1; id <= MAX_NODES; id++)
+    if (nodes[id].peer) pendingMask |= 1 << id;
+  lastCmdMs = now - CMD_GAP_MS;
   Serial.println("[CAL] button held 3 s -> calibrate all nodes (sit straight and keep still)");
+  if (!pendingMask) Serial.println("[CAL] no node seen yet -> nothing to send");
+}
+
+// เช็ก ACK ที่ onRecv จดไว้ แล้วส่งซ้ำเฉพาะ node ที่ยังไม่ตอบ
+void serviceCommand(uint32_t now) {
+  for (int id = 1; id <= MAX_NODES; id++) {
+    if ((pendingMask & (1 << id)) && ackedCmdId[id] == cmdId) {
+      pendingMask &= ~(1 << id);
+      ackMask |= 1 << id;
+      cmdAcked++;
+      Serial.printf("[CAL] node %c ACK (try %d, %lu ms)\n", toupper(nodeTag(id)), cmdTries,
+                    (unsigned long)(now - calStartMs));
+    }
+  }
+  if (!pendingMask || now - lastCmdMs < CMD_GAP_MS) return;
+  if (cmdTries >= CMD_MAX_TRIES) {
+    for (int id = 1; id <= MAX_NODES; id++)
+      if (pendingMask & (1 << id)) {
+        cmdNoAck++;
+        Serial.printf("[CAL] node %c NO ACK after %d tries (offline? press BOOT on that node)\n",
+                      toupper(nodeTag(id)), cmdTries);
+      }
+    pendingMask = 0;
+    return;
+  }
+  lastCmdMs = now;
+  cmdTries++;
+  sendCalibrate();
 }
 
 void onPress(uint32_t now) {
@@ -431,11 +481,7 @@ void update(uint32_t now) {
     resumeOnRelease = false;
     startCalibration(now);
   }
-  if (cmdLeft > 0 && now - lastCmdMs >= CMD_GAP_MS) {
-    lastCmdMs = now;
-    cmdLeft--;
-    sendCalibrate();
-  }
+  serviceCommand(now);
   if (calibrating && now - calStartMs >= CAL_PAUSE_MS) {
     calibrating = false;
     stopped     = false;
@@ -507,7 +553,7 @@ struct AiState {
 static AiState ai = {};
 
 // หาเลขหลัง "key": ใน JSON แบบแบน ๆ (payload เล็ก ไม่ต้องใช้ library)
-static bool jsonNum(const char *s, const char *key, float &out) {
+static bool jsonNum(const char *s, const char *key, double &out) {
   char pat[24];
   snprintf(pat, sizeof(pat), "\"%s\":", key);
   const char *q = strstr(s, pat);
@@ -515,9 +561,15 @@ static bool jsonNum(const char *s, const char *key, float &out) {
   q += strlen(pat);
   while (*q == ' ') q++;
   char *end;
-  float v = strtof(q, &end);
+  double v = strtod(q, &end);
   if (end == q) return false;
   out = v;
+  return true;
+}
+static bool jsonNum(const char *s, const char *key, float &out) {
+  double v;
+  if (!jsonNum(s, key, v)) return false;
+  out = (float)v;
   return true;
 }
 
@@ -833,9 +885,14 @@ WiFiClient net;  // unit test บนคอมไม่มี TLS
 PubSubClient mqtt(net);
 static uint32_t publishCount = 0;
 
+namespace backlog {
+void onResponse(const uint8_t *payload, unsigned int len);
+}
+
 // รันใน mqtt.loop() (context ของ loop ไม่ใช่ ISR) งานเบา ๆ: parse แล้วเก็บค่า
 void onMqttMessage(char *topic, uint8_t *payload, unsigned int len) {
   if (strcmp(topic, TOPIC_AI) == 0 && !handleAiMessage(payload, len, millis())) ai.badMsgs++;
+  else if (strncmp(topic, TOPIC_BATCH_RESP, strlen(TOPIC_BATCH_RESP)) == 0) backlog::onResponse(payload, len);
 }
 
 void printMacForNode() {
@@ -876,6 +933,8 @@ void ensureMqtt() {
     Serial.println("OK");
     bool sub = mqtt.subscribe(TOPIC_AI);  // ต้อง subscribe ใหม่ทุกครั้งที่ต่อใหม่
     Serial.printf("[MQTT] subscribe %s %s\n", TOPIC_AI, sub ? "OK" : "FAILED");
+    sub = mqtt.subscribe(TOPIC_PRIVATE);  // ACK ของข้อมูลย้อนหลัง (E4)
+    Serial.printf("[MQTT] subscribe %s %s\n", TOPIC_PRIVATE, sub ? "OK" : "FAILED");
   } else {
     // -4 timeout, 4 bad credentials, 5 unauthorized: เช็ก Client ID / Token / Secret
     Serial.printf("FAIL rc=%d\n", mqtt.state());
@@ -960,53 +1019,219 @@ void poll(uint32_t now) {
 }
 }  // namespace local
 
-void publishShadow() {
-  JsonBuf j;
-  j.raw("{\"data\":{");
-  float dist = distanceMedianCm();
-  if (dist > 0) j.num("gw_dist_cm", dist);
-  j.num("gw_uptime_s", millis() / 1000.0f, 0);
-  j.num("gw_motion", motionRecent(millis()) ? 1 : 0, 0);
-  j.num("gw_present", alert.present ? 1 : 0, 0);
-  j.num("gw_flag", alert.flagUp ? 1 : 0, 0);
-  j.num("gw_stop", estop::stopped ? 1 : 0, 0);
-  j.num("gw_cal", estop::calibrating ? 1 : 0, 0);
-  j.num("gw_use", rules::use, 0);  // bitmask แหล่งที่ใช้ตัดสิน (rules::Src)
-  j.num("gw_why", alert.why, 0);   // bitmask แหล่งที่ตอนนี้บอกว่าไม่ดี
-  if (ai.seen) {
-    bool aiOk = aiFresh(millis());
-    j.num("ai_online", aiOk ? 1 : 0, 0);
-    if (aiOk) j.num("ai_bad", ai.bad ? 1 : 0, 0);
-    if (aiOk) j.num("ai_p", ai.p, 2);
-  }
+// ---------------- Snapshot: สถานะทั้งระบบ ณ เวลาหนึ่ง ----------------
+// ใช้ทั้งส่งสด (publishShadow) และเก็บพักไว้ส่งย้อนหลังตอน NETPIE หลุด (backlog) จึงเก็บเป็นตัวเลข ไม่ใช่ข้อความ
+struct NodeSnap {
+  bool     seen, online;
+  uint8_t  flags;
+  int8_t   rssi;
+  uint32_t seq;
+  float    pdr, pitch, roll, gyro, light, fsr1, fsr2;
+};
+struct Snapshot {
+  uint32_t t_ms;
+  float    dist;  // <= 0 = ไม่มีค่า
+  uint32_t uptime_s;
+  bool     motion, present, flag, stop, cal;
+  uint8_t  use, why;
+  int8_t   ai;  // -1 = ไม่เคยได้ยิน AI, 0 = เงียบเกินกำหนด, 1 = ใช้ได้
+  bool     aiBad;
+  float    aiP;
+  NodeSnap n[MAX_NODES];  // index = node_id - 1
+};
 
-  uint32_t now = millis();
+void capture(Snapshot &s, uint32_t now) {
+  s.t_ms     = now;
+  s.dist     = distanceMedianCm();
+  s.uptime_s = now / 1000;
+  s.motion   = motionRecent(now);
+  s.present  = alert.present;
+  s.flag     = alert.flagUp;
+  s.stop     = estop::stopped;
+  s.cal      = estop::calibrating;
+  s.use      = rules::use;
+  s.why      = alert.why;
+  s.ai       = !ai.seen ? -1 : (aiFresh(now) ? 1 : 0);
+  s.aiBad    = ai.bad;
+  s.aiP      = ai.p;
   for (int id = 1; id <= MAX_NODES; id++) {
     const NodeState &n = nodes[id];
+    NodeSnap        &o = s.n[id - 1];
+    o.seen   = n.seen;
+    o.online = n.seen && now - n.last_rx_ms < NODE_TIMEOUT_MS;
+    o.flags  = n.last.flags;
+    o.rssi   = n.rssi;
+    o.seq    = n.last.seq;
+    o.pdr    = nodePdr(n);
+    o.pitch  = n.last.pitch_deg;
+    o.roll   = n.last.roll_deg;
+    o.gyro   = n.last.gyro_mag_dps;
+    o.light  = n.last.light_pct;
+    o.fsr1   = n.last.fsr1;
+    o.fsr2   = n.last.fsr2;
+  }
+}
+
+// เขียนเฉพาะ {...} ของ data (ไม่มีคำว่า "data" ครอบ)
+void writeData(JsonBuf &j, const Snapshot &s) {
+  j.raw("{");
+  if (s.dist > 0) j.num("gw_dist_cm", s.dist);
+  j.num("gw_uptime_s", s.uptime_s, 0);
+  j.num("gw_motion", s.motion, 0);
+  j.num("gw_present", s.present, 0);
+  j.num("gw_flag", s.flag, 0);
+  j.num("gw_stop", s.stop, 0);
+  j.num("gw_cal", s.cal, 0);
+  j.num("gw_use", s.use, 0);  // bitmask แหล่งที่ใช้ตัดสิน (rules::Src)
+  j.num("gw_why", s.why, 0);  // bitmask แหล่งที่ตอนนี้บอกว่าไม่ดี
+  if (s.ai >= 0) {
+    j.num("ai_online", s.ai, 0);
+    if (s.ai) j.num("ai_bad", s.aiBad, 0);
+    if (s.ai) j.num("ai_p", s.aiP, 2);
+  }
+  for (int id = 1; id <= MAX_NODES; id++) {
+    const NodeSnap &n = s.n[id - 1];
     if (!n.seen) continue;
     char key[24];
     char t = nodeTag(id);
-    bool online = now - n.last_rx_ms < NODE_TIMEOUT_MS;
-    snprintf(key, sizeof(key), "%c_online", t); j.num(key, online ? 1 : 0, 0);
-    snprintf(key, sizeof(key), "%c_seq", t);    j.num(key, (float)n.last.seq, 0);
-    snprintf(key, sizeof(key), "%c_pdr", t);    j.num(key, nodePdr(n));
+    snprintf(key, sizeof(key), "%c_online", t); j.num(key, n.online, 0);
+    snprintf(key, sizeof(key), "%c_seq", t);    j.num(key, (float)n.seq, 0);
+    snprintf(key, sizeof(key), "%c_pdr", t);    j.num(key, n.pdr);
     snprintf(key, sizeof(key), "%c_rssi", t);   j.num(key, n.rssi, 0);
-    if (!online) continue;  // offline แล้วไม่ส่งค่าเก่าซ้ำ ให้ dashboard เห็นว่าหลุด
-    if (n.last.flags & FLAG_IMU_OK) {
-      snprintf(key, sizeof(key), "%c_pitch", t); j.num(key, n.last.pitch_deg);
-      snprintf(key, sizeof(key), "%c_roll", t);  j.num(key, n.last.roll_deg);
-      snprintf(key, sizeof(key), "%c_gyro", t);  j.num(key, n.last.gyro_mag_dps);
+    if (!n.online) continue;  // offline แล้วไม่ส่งค่าเก่าซ้ำ ให้ dashboard เห็นว่าหลุด
+    if (n.flags & FLAG_IMU_OK) {
+      snprintf(key, sizeof(key), "%c_pitch", t); j.num(key, n.pitch);
+      snprintf(key, sizeof(key), "%c_roll", t);  j.num(key, n.roll);
+      snprintf(key, sizeof(key), "%c_gyro", t);  j.num(key, n.gyro);
     }
-    if (n.last.flags & FLAG_LIGHT_OK) {
-      snprintf(key, sizeof(key), (n.last.flags & FLAG_LIGHT_LUX) ? "%c_lux" : "%c_light", t);
-      j.num(key, n.last.light_pct, 0);
+    if (n.flags & FLAG_LIGHT_OK) {
+      snprintf(key, sizeof(key), (n.flags & FLAG_LIGHT_LUX) ? "%c_lux" : "%c_light", t);
+      j.num(key, n.light, 0);
     }
-    if (n.last.flags & FLAG_FSR_OK) {
-      snprintf(key, sizeof(key), "%c_fsr1", t);  j.num(key, n.last.fsr1);
-      snprintf(key, sizeof(key), "%c_fsr2", t);  j.num(key, n.last.fsr2);
+    if (n.flags & FLAG_FSR_OK) {
+      snprintf(key, sizeof(key), "%c_fsr1", t);  j.num(key, n.fsr1);
+      snprintf(key, sizeof(key), "%c_fsr2", t);  j.num(key, n.fsr2);
     }
   }
+}
+
+// ---------------- Store-and-forward ขึ้น NETPIE (E4) ----------------
+// MQTT หลุด / publish ไม่ผ่าน -> จด Snapshot ลง ring buffer ทุก SAMPLE_MS (RAM, 120 ช่อง = ย้อนหลัง 10 นาที)
+// ต่อกลับได้ -> ส่งทีละชุดผ่าน @shadow/batch/update พร้อม "ts" = เวลาที่เกิดจริง (ms ย้อนจากตอนนี้ ค่าติดลบ)
+//   NETPIE เก็บลง feed ตามเวลาจริง (กราฟย้อนหลังไม่มีช่องโหว่) และค่าเก่าไม่ทับค่าปัจจุบันใน shadow
+// ACK: ลบออกจาก buffer ก็ต่อเมื่อ NETPIE ตอบที่ @private/shadow/batch/update/response แล้วเท่านั้น
+//   ไม่ตอบใน ACK_TIMEOUT_MS -> ส่งชุดเดิมซ้ำ | หลุดอีกระหว่างส่ง -> ข้อมูลยังอยู่ ส่งใหม่ตอนต่อได้
+// buffer เต็ม -> ทับตัวเก่าสุด (เก็บช่วงล่าสุดไว้) | ไฟดับ/รีบูต = ข้อมูลใน RAM หาย (ข้อจำกัด)
+namespace backlog {
+const int      SLOTS          = 120;
+const uint32_t SAMPLE_MS      = 5000;
+const int      BATCH_MAX      = 8;
+const uint32_t ACK_TIMEOUT_MS = 5000;
+const uint32_t SEND_GAP_MS    = 300;  // เว้นระหว่างชุด ไม่ให้ loop สะดุดและไม่ยิง NETPIE รัว
+
+Snapshot ring[SLOTS];
+int      head = 0, count = 0;  // head = ตัวเก่าสุด
+int      inflight = 0;         // จำนวนตัวแรกของ ring ที่ส่งไปแล้วรอ ACK
+bool     waiting = false, recordedAny = false;
+uint32_t sentMs = 0, lastSendMs = 0, lastRecordMs = 0;
+uint32_t recorded = 0, overwritten = 0, flushed = 0, timeouts = 0, batches = 0;
+char     batchBuf[4096];
+
+void record(const Snapshot &s) {
+  if (recordedAny && s.t_ms - lastRecordMs < SAMPLE_MS) return;
+  recordedAny  = true;
+  lastRecordMs = s.t_ms;
+  recorded++;
+  if (count == SLOTS) {  // เต็ม: ทิ้งตัวเก่าสุด
+    head = (head + 1) % SLOTS;
+    count--;
+    overwritten++;
+    if (inflight > 0) inflight--;  // ตัวที่ทิ้งเป็นตัวที่ส่งไปแล้ว
+  }
+  ring[(head + count) % SLOTS] = s;
+  count++;
+  if (count == 1 || count % 12 == 0)
+    Serial.printf("[SAF] NETPIE offline -> stored %d record(s) for later (max %d)\n", count, SLOTS);
+}
+
+// คำตอบจาก NETPIE ของ batch ล่าสุด = ACK  เช่น {"deviceid":"...","total":4,"mints":...,"maxts":...}
+// total = จำนวนที่ NETPIE บันทึกจริง | ไม่พิมพ์ payload ทั้งก้อนเพราะมี deviceid (= Client ID)
+void onResponse(const uint8_t *payload, unsigned int len) {
+  if (!waiting) return;
+  char  buf[256];
+  unsigned int n = min(len, (unsigned int)sizeof(buf) - 1);
+  memcpy(buf, payload, n);
+  buf[n] = 0;
+  double total = -1, mints = 0, maxts = 0;  // mints/maxts เป็น ms ยาว 13 หลัก float เก็บไม่พอ
+  jsonNum(buf, "total", total);
+  if (total >= 0 && (int)total != inflight) {  // NETPIE รับไม่ครบ -> ส่งชุดเดิมใหม่
+    waiting = false;
+    Serial.printf("[SAF] NETPIE stored %d of %d -> resend\n", (int)total, inflight);
+    return;
+  }
+  waiting = false;
+  head    = (head + inflight) % SLOTS;
+  count  -= inflight;
+  flushed += inflight;
+  bool span = jsonNum(buf, "mints", mints) && jsonNum(buf, "maxts", maxts);
+  Serial.printf("[SAF] NETPIE ACK: %d record(s) stored (span %.0f s), %d left\n", inflight,
+                span ? (maxts - mints) / 1000.0 : 0.0, count);
+  inflight = 0;
+}
+
+void service(uint32_t now, bool connected) {
+  if (!connected) {
+    waiting  = false;  // ACK ไม่มาแล้ว ข้อมูลยังอยู่ครบ ส่งใหม่ตอนต่อได้
+    inflight = 0;
+    return;
+  }
+  if (waiting) {
+    if (now - sentMs < ACK_TIMEOUT_MS) return;
+    waiting = false;
+    timeouts++;
+    Serial.printf("[SAF] no ACK in %lu ms -> resend\n", (unsigned long)ACK_TIMEOUT_MS);
+  }
+  if (!count || now - lastSendMs < SEND_GAP_MS) return;
+  lastSendMs = now;
+
+  size_t n = snprintf(batchBuf, sizeof(batchBuf), "{\"batch\":[");
+  int    k = 0;
+  for (; k < count && k < BATCH_MAX; k++) {
+    const Snapshot &s = ring[(head + k) % SLOTS];
+    JsonBuf j;
+    writeData(j, s);
+    j.raw("}");
+    int32_t ago = (int32_t)(now - s.t_ms);
+    char    tail[32];
+    int     tl = snprintf(tail, sizeof(tail), ",\"ts\":%ld}", (long)-ago);
+    if (n + 9 + j.n + tl + 20 >= sizeof(batchBuf)) break;  // ชุดนี้เต็มแล้ว
+    n += snprintf(batchBuf + n, sizeof(batchBuf) - n, "%s{\"data\":%s%s", k ? "," : "", j.s, tail);
+  }
+  if (!k) return;
+  n += snprintf(batchBuf + n, sizeof(batchBuf) - n, "],\"merged\":true}");
+  if (!mqtt.publish(TOPIC_BATCH, batchBuf)) {
+    Serial.println("[SAF] batch publish FAILED -> retry");
+    return;
+  }
+  batches++;
+  waiting  = true;
+  inflight = k;
+  sentMs   = now;
+  Serial.printf("[SAF] sent %d stored record(s) (oldest %lu s ago, %d waiting) -> wait ACK\n", k,
+                (unsigned long)((now - ring[head].t_ms) / 1000), count);
+}
+}  // namespace backlog
+
+void publishShadow() {
+  uint32_t now = millis();
+  Snapshot snap;
+  capture(snap, now);
+  JsonBuf j;
+  j.raw("{\"data\":");
+  writeData(j, snap);
+  if (backlog::count) j.num("gw_backlog", backlog::count, 0);  // มีข้อมูลค้างรอส่งย้อนหลัง
   j.raw("}}");
+  float dist = snap.dist;
 
   Serial.printf("[US] raw=%.1fcm median=%.1fcm ok=%lu fail=%lu | PIR=%d motions=%lu | present=%d close=%d slouch=%d ai=%s flag=%s%s\n",
                 lastRawCm, dist, (unsigned long)ultraOk, (unsigned long)ultraFail, (int)pirLevel,
@@ -1017,11 +1242,13 @@ void publishShadow() {
 
   local::broadcast(j.s, mqtt.connected());  // dashboard บน laptop ได้ข้อมูลแม้ NETPIE หลุด
   if (!mqtt.connected()) {
-    Serial.printf("[GW] dist=%.1fcm | MQTT offline (not published)\n", dist);
+    Serial.printf("[GW] dist=%.1fcm | MQTT offline (stored for later: %d)\n", dist, backlog::count);
+    backlog::record(snap);
     return;
   }
   bool ok = mqtt.publish(TOPIC_SHADOW, j.s);
   if (ok) publishCount++;
+  else backlog::record(snap);
   Serial.printf("[MQTT] %s #%lu %s\n", ok ? "published" : "PUBLISH FAILED", (unsigned long)publishCount, j.s);
 }
 
@@ -1096,7 +1323,7 @@ void setup() {
 #endif
   mqtt.setServer(MQTT_HOST, MQTT_PORT);
   mqtt.setCallback(onMqttMessage);
-  mqtt.setBufferSize(1024);
+  mqtt.setBufferSize(sizeof(backlog::batchBuf) + 256);  // batch ข้อมูลย้อนหลัง (E4) + header/topic
   mqtt.setSocketTimeout(5);
 }
 
@@ -1120,6 +1347,7 @@ void loop() {
 
   ensureMqtt();
   mqtt.loop();
+  backlog::service(now, mqtt.connected());
   ota::handle();
 
   if (now - lastPublishMs >= PUBLISH_INTERVAL_MS) {

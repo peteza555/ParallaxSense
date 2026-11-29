@@ -306,6 +306,8 @@ void onSent(const uint8_t *mac, esp_now_send_status_t status) {
 
 // คำสั่งจาก gateway (ทิศกลับของ ESP-NOW): รับเฉพาะจาก GATEWAY_MAC แล้วแค่ตั้ง flag ให้ loop ทำต่อ
 static volatile uint32_t lastCmdId = 0;
+static volatile uint32_t ackId = 0;   // E4: cmd_id ที่ต้องตอบ ACK (0 = ไม่มี) loop เป็นคนส่ง ไม่ส่งใน callback
+static volatile uint8_t  ackCmd = 0;
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
 void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
@@ -316,7 +318,10 @@ void onRecv(const uint8_t *mac, const uint8_t *data, int len) {
   if (len != (int)sizeof(GatewayCommand) || memcmp(mac, gatewayMac, 6) != 0) return;
   GatewayCommand c;
   memcpy(&c, data, sizeof(c));
-  if (c.version != CMD_VERSION || c.magic != CMD_MAGIC || c.cmd_id == lastCmdId) return;  // ส่งซ้ำ = ทำครั้งเดียว
+  if (c.version != CMD_VERSION || c.magic != CMD_MAGIC || c.cmd_id == 0) return;
+  ackCmd = c.cmd;
+  ackId  = c.cmd_id;                  // ตอบทุกครั้ง แม้เป็นคำสั่งซ้ำ (ACK รอบก่อนอาจหล่น)
+  if (c.cmd_id == lastCmdId) return;  // ส่งซ้ำ = ทำครั้งเดียว
   lastCmdId = c.cmd_id;
   if (c.cmd == CMD_CALIBRATE) {
     calib::fromGateway = true;
@@ -357,6 +362,15 @@ bool setupEspNow() {
   peer.ifidx = WIFI_IF_STA;
   peer.encrypt = false;
   return esp_now_add_peer(&peer) == ESP_OK;
+}
+
+// E4: ส่ง ACK ของคำสั่งล่าสุดกลับไป gateway (เรียกจาก loop)
+void sendPendingAck() {
+  uint32_t id = ackId;
+  if (!id) return;
+  ackId = 0;
+  CommandAck a = {CMD_VERSION, ACK_MAGIC, NODE_B, ackCmd, id};
+  esp_now_send(gatewayMac, (const uint8_t *)&a, sizeof(a));
 }
 
 static bool imuOk = false;
@@ -401,6 +415,7 @@ void loop() {
   static uint32_t lastImuUs = micros();
   static uint32_t lastSendMs = 0, lastStatsMs = 0;
 
+  sendPendingAck();  // ก่อน calibrate (ซึ่งบล็อก ~2 s) gateway จะได้ไม่ต้องส่งซ้ำ
   if (calib::requested) {
     calib::requested = false;
     if (calib::fromGateway) {

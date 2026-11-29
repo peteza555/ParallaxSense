@@ -34,7 +34,7 @@
 | Message format | `NodePacket` (node→gateway), `GatewayCommand` (gateway→node) | `include/packet.h` |
 | AI + dashboard | วิเคราะห์ท่าจากกล้อง, หน้าเว็บ, ลิงก์ UDP | `ai/posture_ai.py`, `ai/dashboard.py`, `ai/dashboard/index.html` |
 | Cloud schema | ฟิลด์ที่ NETPIE เก็บ 30 วัน | `netpie/device_schema.json` |
-| Unit test | 30 test ของ logic gateway (รันบนคอม) | `test/test_gateway/test_main.cpp` |
+| Unit test | 33 test ของ logic gateway (รันบนคอม) | `test/test_gateway/test_main.cpp` |
 
 ---
 
@@ -104,7 +104,7 @@
 |---|---|
 | กดลง (ทำงานอยู่) | หยุดทันที, LED ติด, `gw_stop=1` |
 | กดสั้น (หยุดอยู่) | ทำงานต่อ (นับ 5 s ใหม่) |
-| กดค้าง 3 s | ส่ง `CMD_CALIBRATE` ไปทุก node (ส่งซ้ำ 3 รอบ, node ทำครั้งเดียวต่อ `cmd_id`), ทำงานต่อเองหลัง 5 s และจำสัดส่วน FSR เป็นท่าอ้างอิง |
+| กดค้าง 3 s | ส่ง `CMD_CALIBRATE` ไปทุก node (node ตอบ ACK, ส่งซ้ำเฉพาะตัวที่ยังไม่ตอบ สูงสุด 8 ครั้ง, node ทำครั้งเดียวต่อ `cmd_id`), ทำงานต่อเองหลัง 5 s และจำสัดส่วน FSR เป็นท่าอ้างอิง |
 
 ### 3.4 การสื่อสาร
 | ลิงก์ | โปรโตคอล | รายละเอียด |
@@ -160,7 +160,8 @@ hotspot Samsung บล็อก broadcast → laptop ส่ง hello แบบ u
 | E1 FreeRTOS | ✅ Node A: 3 task (imu prio 3 / comms prio 2 / light prio 1) + queue mailbox + I2C mutex + event group | `namespace rtos` ใน Node A |
 | E5 Security | ✅ MQTT over TLS 8883 + ตรวจ cert + credentials, ไม่มี secret ใน repo (CI สแกน) | `include/netpie_ca.h` |
 | E6 OTA | ✅ gateway อัปโหลดผ่าน Wi-Fi มีรหัสผ่าน (ทดสอบแล้ว 29 พ.ย.) | `namespace ota`, `[env:gateway_ota]` |
-| E3, E4, E7 | ❌ ยังไม่ได้ทำ | ไม่มี ACK/buffer ตอน cloud ล่ม (E4) |
+| E4 Reliable comm | ✅ ACK ของคำสั่ง calibrate (ส่งซ้ำเฉพาะ node ที่ยังไม่ตอบ) + store-and-forward ขึ้น NETPIE ด้วย `@shadow/batch/update` ลบเมื่อได้ ACK | `CommandAck`, `estop::serviceCommand`, `backlog::` |
+| E3, E7 | ❌ ยังไม่ได้ทำ | low power, AI บน MCU |
 
 ---
 
@@ -176,10 +177,11 @@ hotspot Samsung บล็อก broadcast → laptop ส่ง hello แบบ u
 | AI fps | ~21–31 fps (เปิด dashboard ไม่ทำให้ช้าลง: 25 vs 21 fps) | ค่า fps ใน log |
 | AI accuracy | 91.2% (held-out 20% ท้ายของทุก session) · คนที่ไม่เคยเห็น เฉลี่ย 73.1% (52.4–83.4%) | `posture_ai.py train` → `ai/model/metrics.json` |
 | AI → ธงขึ้น | 5.0 s ตามที่ออกแบบ (AI BAD 12.4 s → ธง 17.4 s) | Serial ของ gateway |
-| คำสั่ง calibrate gateway → node | ได้รับภายใน 0.1 s, calibrate เสร็จ +2.2 s | Serial 3 บอร์ดพร้อมกัน |
+| คำสั่ง calibrate gateway → node | ACK กลับมาใน 22 ms (ครั้งแรก ไม่ต้องส่งซ้ำ), calibrate เสร็จ +2.1–2.4 s | Serial 3 บอร์ดพร้อมกัน |
 | Discord | HTTP 204 ทุกข้อความ, ~3.5 s/ข้อความ | log `[NOTIFY] Discord OK` |
 | IMU ของ Node A (E1) | รอบห่างสูงสุด 10.0 ms (ตั้งไว้ 10 ms); ระหว่างสแกน channel 6.6 s ยัง ≤ 10.7 ms | `imu max gap` ใน Serial ของ Node A |
 | ต่อ NETPIE แบบ TLS (E5) | ~1.3 s ตอนบูต | Serial ของ gateway |
+| Store-and-forward (E4) | NETPIE หลุด 45 s (เชื่อมต่อขาด ๆ ติด ๆ): พักไว้ 6 ชุด ไม่หายเลยแม้ส่งค้างกลางทาง 8 ครั้ง, NETPIE ตอบ `total` 6 ช่วงเวลา 30 s ตรงกับที่เกิดจริง | `[SAF]` ใน Serial ของ gateway |
 
 ---
 
@@ -191,5 +193,5 @@ hotspot Samsung บล็อก broadcast → laptop ส่ง hello แบบ u
 - **ลิงก์ UDP ไม่มีการยืนยันตัวตน** ใครใน hotspot เดียวกันส่งผล AI / selector ปลอมได้ (แค่ยก/ลดธง) → ใช้ hotspot ของตัวเอง
 - **ลิงก์ ESP-NOW และ UDP ไม่เข้ารหัส** (โจทย์ไม่บังคับสำหรับ node–gateway) ส่วน cloud เข้ารหัสแล้ว (E5)
 - **ช่วง ~20 s แรกหลังบูต gateway** ปุ่มหยุดยังไม่ทำงาน (รอต่อ Wi-Fi ใน setup) — servo อยู่ตำแหน่งธงลง
-- **ไม่มี store-and-forward** ถ้า NETPIE หลุด ข้อมูลช่วงนั้นไม่ขึ้น cloud (dashboard บน laptop ยังเห็น)
+- **ข้อมูลที่พักไว้ตอน NETPIE หลุดอยู่ใน RAM** (E4) เก็บได้ 10 นาที (ทุก 5 s) เกินนั้นทับตัวเก่าสุด, gateway รีบูตระหว่างหลุด = ข้อมูลที่พักไว้หาย
 - เกณฑ์ "ที่มืด" 50 lx อาจต่ำ/สูงไปสำหรับห้องที่ demo → ปรับ `DARK_LUX` ใน `rules::`

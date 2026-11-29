@@ -109,7 +109,7 @@ MPU6050 ให้ทั้ง accelerometer และ gyroscope สำหรั�
 | กดค้าง 3 วินาที | ส่งคำสั่ง calibrate ไป Node A/B ทาง ESP-NOW (นั่งตัวตรงนิ่ง ๆ) LED กระพริบ `gw_cal=1` แล้วทำงานต่อเองหลัง 5 วินาที |
 
 gateway จำ MAC ของแต่ละ node จาก packet ที่รับ แล้วส่ง `GatewayCommand` (ใน `include/packet.h`) กลับไป
-node รับเฉพาะจาก `GATEWAY_MAC` และทำครั้งเดียวต่อ `cmd_id` (gateway ส่งซ้ำ 3 รอบกันหล่น) — ปุ่ม BOOT ที่ node ยังใช้ calibrate ได้เหมือนเดิม
+node รับเฉพาะจาก `GATEWAY_MAC` และทำครั้งเดียวต่อ `cmd_id` (node ตอบ ACK กลับ gateway ส่งซ้ำเฉพาะตัวที่ยังไม่ตอบ สูงสุด 8 ครั้ง — E4) — ปุ่ม BOOT ที่ node ยังใช้ calibrate ได้เหมือนเดิม
 
 ## ตั้งค่า NETPIE2020
 
@@ -247,6 +247,7 @@ pio test -e native     # unit test logic ของ gateway: PDR, online/offline,
 |---|---|---|
 | **E1** FreeRTOS | Node A แยกเป็น 3 task: `imu` prio 3 (10 ms), `comms` prio 2 (200 ms), `light` prio 1 (200 ms) สื่อสารด้วย queue แบบ mailbox, mutex ของสาย I2C, event group สั่ง calibrate | `namespace rtos` ใน `src/node_a/main.cpp` |
 | **E2** Interrupt | PIR และปุ่มหยุด: ISR จดแค่เวลา งานทำใน loop | `onPir`, `estop::onEdge` ใน gateway |
+| **E4** Reliable comm | (1) คำสั่ง calibrate: node ตอบ `CommandAck` gateway ส่งซ้ำเฉพาะตัวที่ยังไม่ตอบทุก 250 ms สูงสุด 8 ครั้ง (2) store-and-forward: NETPIE หลุด → เก็บ snapshot ทุก 5 s ใน RAM (120 ช่อง = 10 นาที) ต่อได้ → ส่งย้อนหลังผ่าน `@shadow/batch/update` พร้อมเวลาจริง ลบเมื่อ NETPIE ตอบ ACK ครบเท่านั้น | `CommandAck` ใน `packet.h`, `estop::serviceCommand`, `namespace backlog` |
 | **E5** Security | MQTT over TLS พอร์ต **8883** ตรวจ cert ด้วย root CA ที่ฝังไว้ + Client ID/Token/Secret, secret อยู่ใน `secrets.h` (.gitignore) + CI สแกน secret | `include/netpie_ca.h`, `MQTT_PORT` |
 | **E6** OTA | gateway อัปเดต firmware ผ่าน Wi-Fi มีรหัสผ่าน | `namespace ota`, `[env:gateway_ota]`, `tools/ota_auth.py` |
 | **E8** Driver | MPU6050 และ BH1750 เขียนเองระดับ register ผ่าน I2C | `namespace mpu`, `namespace light` ใน Node A |
@@ -261,4 +262,13 @@ pio test -e native     # unit test logic ของ gateway: PDR, online/offline,
 3. `pio run -e gateway_ota -t upload` (หา `parallaxsense-gw.local` ไม่เจอ → `--upload-port <IP จาก Serial>`)
    รหัสอ่านจาก `secrets.h` เอง ระหว่างอัปเดตธงลงและ servo ถูกตัด
 
-ยังไม่ได้ทำ: E3 (low power), E4 (ACK + store-and-forward), E7 (AI บน MCU)
+**E4 ดูผลยังไง**
+- กดปุ่ม gateway ค้าง 3 s → Serial ของ gateway ขึ้น `[CAL] node A ACK (try 1, ... ms)` ทุก node ที่ตอบ
+  ถอดไฟ node ตัวหนึ่งก่อนกด → ขึ้น `[CAL] node B NO ACK after 8 tries` แทน (ไม่ส่งไม่รู้จบ)
+- ปิดเน็ตมือถือ (hotspot ยังเปิด) ~30 s → `[SAF] NETPIE offline -> stored ...` และ dashboard บน laptop ขึ้นจำนวนที่พักไว้
+  เปิดเน็ตกลับ → `[SAF] sent N stored record(s) ...` แล้ว `[SAF] NETPIE ACK: N record(s) stored (span 30 s), 0 left`
+  กราฟ feed บน NETPIE มีข้อมูลช่วงที่หลุดครบ ตามเวลาที่เกิดจริง
+- ข้อมูลจาก node → gateway ไม่ส่งซ้ำ: ค่าท่านั่งส่งใหม่ทุก 200 ms ค่าเก่าที่หล่นไม่มีประโยชน์แล้ว (ใช้ ACK ของ ESP-NOW + seq วัด PDR พอ)
+- ข้อจำกัด: buffer อยู่ใน RAM ไฟดับ/รีบูตระหว่างหลุด = ข้อมูลที่พักไว้หาย, ส่งแบบ at-least-once (ถ้า ACK หล่น อาจได้ข้อมูลซ้ำที่เวลาเดียวกัน)
+
+ยังไม่ได้ทำ: E3 (low power), E7 (AI บน MCU)

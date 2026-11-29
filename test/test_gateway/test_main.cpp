@@ -107,18 +107,19 @@ esp_err_t esp_now_send(const uint8_t *mac, const uint8_t *data, size_t len) {
   return 0;
 }
 
-static std::vector<std::string> published;
+static std::vector<std::string> published;  // @shadow/data/update (ส่งสด)
+static std::vector<std::string> batches;    // @shadow/batch/update (ข้อมูลย้อนหลัง E4)
 PubSubClient::PubSubClient(WiFiClient &) {}
 void PubSubClient::setServer(const char *, uint16_t) {}
 bool PubSubClient::setBufferSize(uint16_t) { return true; }
 void PubSubClient::setSocketTimeout(uint16_t) {}
-static bool mqtt_up = false;
-bool PubSubClient::connect(const char *, const char *, const char *) { return mqtt_up = true; }
+static bool mqtt_up = false, mqtt_refuse = false;  // mqtt_refuse = จำลอง NETPIE ล่ม ต่อไม่ติด
+bool PubSubClient::connect(const char *, const char *, const char *) { return mqtt_up = !mqtt_refuse; }
 bool PubSubClient::connected() { return mqtt_up; }
 int PubSubClient::state() { return 0; }
 bool PubSubClient::loop() { return true; }
-bool PubSubClient::publish(const char *, const char *p) {
-  published.push_back(p);
+bool PubSubClient::publish(const char *t, const char *p) {
+  (strcmp(t, TOPIC_BATCH) == 0 ? batches : published).push_back(p);
   return true;
 }
 
@@ -356,8 +357,9 @@ void test_bh1750_lux_published_as_a_lux() {
 
 // ---------------- AI จาก laptop (@msg/ai) ----------------
 void test_subscribes_to_ai_topic_on_connect() {
-  TEST_ASSERT_EQUAL_UINT32(1, subscribed.size());
+  TEST_ASSERT_EQUAL_UINT32(2, subscribed.size());
   TEST_ASSERT_EQUAL_STRING("@msg/ai", subscribed[0].c_str());
+  TEST_ASSERT_EQUAL_STRING("@private/#", subscribed[1].c_str());  // ACK ของ batch (E4)
 }
 
 void test_ai_bad_raises_flag_then_ignored_when_stale() {
@@ -422,6 +424,15 @@ void test_short_press_resumes_and_needs_5s_again() {
   TEST_ASSERT_TRUE(alert.flagUp);
 }
 
+// node ตอบ ACK ของคำสั่ง (E4) ทาง ESP-NOW เหมือนของจริง
+static void sendAck(uint8_t node, uint32_t cmdId, uint8_t magic = ACK_MAGIC) {
+  CommandAck a = {CMD_VERSION, magic, node, CMD_CALIBRATE, cmdId};
+  uint8_t mac[6] = {1, 2, 3, 4, 5, (uint8_t)(5 + node)};
+  wifi_pkt_rx_ctrl_t rc = {};
+  esp_now_recv_info_t info = {mac, nullptr, &rc};
+  onRecv(&info, (const uint8_t *)&a, sizeof(a));
+}
+
 void test_hold_3s_calibrates_all_nodes_then_resumes() {
   sentCmds.clear();
   uint32_t t0 = fake_ms + 100;
@@ -430,9 +441,9 @@ void test_hold_3s_calibrates_all_nodes_then_resumes() {
   TEST_ASSERT_TRUE(estop::stopped);  // หยุดตั้งแต่กดลง
   TEST_ASSERT_FALSE(estop::calibrating);
   TEST_ASSERT_EQUAL_UINT32(0, sentCmds.size());
-  runFor(t0 + 3000, t0 + 3500, -23.45f);  // ครบ 3 s
+  runFor(t0 + 3000, t0 + 3500, -23.45f);  // ครบ 3 s: ส่งทันที แล้วส่งซ้ำทุก 250 ms เพราะยังไม่ได้ ACK
   TEST_ASSERT_TRUE(estop::calibrating);
-  TEST_ASSERT_EQUAL_UINT32(estop::CMD_REPEATS, sentCmds.size());  // node A คือ peer ตัวเดียว
+  TEST_ASSERT_EQUAL_UINT32(2, sentCmds.size());  // node A คือ peer ตัวเดียว: t+3000, t+3300
   const uint8_t macA[6] = {1, 2, 3, 4, 5, 6};
   for (const auto &s : sentCmds) {
     TEST_ASSERT_EQUAL_MEMORY(macA, s.mac, 6);
@@ -442,14 +453,36 @@ void test_hold_3s_calibrates_all_nodes_then_resumes() {
     TEST_ASSERT_EQUAL_UINT32(sentCmds[0].c.cmd_id, s.c.cmd_id);  // ส่งซ้ำด้วย id เดิม
   }
   TEST_ASSERT_NOT_EQUAL(0, sentCmds[0].c.cmd_id);
+  sendAck(NODE_A, sentCmds[0].c.cmd_id - 2);       // ACK ของคำสั่งเก่า -> ไม่นับ
+  sendAck(NODE_A, sentCmds[0].c.cmd_id, 0x00);     // magic ผิด -> ไม่นับ
+  runFor(t0 + 3600, t0 + 3600, -23.45f);
+  TEST_ASSERT_EQUAL_UINT32(3, sentCmds.size());
+  sendAck(NODE_A, sentCmds[0].c.cmd_id);           // node A ตอบแล้ว -> หยุดส่งซ้ำ
   fake_btn = HIGH;  // ปล่อยระหว่าง calibrate: ยังหยุด รอจนครบเวลา
-  runFor(t0 + 3600, t0 + 7900, 0);
+  runFor(t0 + 3700, t0 + 7900, 0);
+  TEST_ASSERT_EQUAL_UINT32(3, sentCmds.size());
+  TEST_ASSERT_EQUAL_UINT8(1 << NODE_A, estop::ackMask);
+  TEST_ASSERT_EQUAL_UINT8(0, estop::pendingMask);
   TEST_ASSERT_TRUE(estop::stopped);
   TEST_ASSERT_TRUE_MESSAGE(has(published.back(), "\"gw_stop\":1,\"gw_cal\":1"), published.back().c_str());
   runFor(t0 + 8000, t0 + 8100, 0);  // ครบ CAL_PAUSE_MS -> กลับมาทำงานเอง
   TEST_ASSERT_FALSE(estop::stopped);
   TEST_ASSERT_FALSE(estop::calibrating);
-  TEST_ASSERT_EQUAL_UINT32(estop::CMD_REPEATS, sentCmds.size());
+  TEST_ASSERT_EQUAL_UINT32(3, sentCmds.size());
+}
+
+void test_calibrate_gives_up_after_max_tries_without_ack() {
+  sentCmds.clear();
+  uint32_t noAck0 = estop::cmdNoAck;
+  uint32_t t0 = fake_ms + 100;
+  fake_btn = LOW;
+  runFor(t0, t0 + 3100, 0);
+  fake_btn = HIGH;
+  runFor(t0 + 3200, t0 + 9000, 0);  // node ไม่ตอบเลย (เช่นแบตหมดแต่ gateway ยังจำ MAC ไว้)
+  TEST_ASSERT_EQUAL_UINT32(estop::CMD_MAX_TRIES, sentCmds.size());  // ส่งซ้ำครบแล้วเลิก ไม่ส่งไม่รู้จบ
+  TEST_ASSERT_EQUAL_UINT32(noAck0 + 1, estop::cmdNoAck);
+  TEST_ASSERT_EQUAL_UINT8(0, estop::ackMask);
+  TEST_ASSERT_FALSE(estop::stopped);  // ระบบยังกลับมาทำงานต่อตามปกติ
 }
 
 void test_isr_catches_quick_tap_and_ignores_release_bounce() {
@@ -662,6 +695,82 @@ void test_seat_lean_uses_calibrated_baseline() {
   rules::setUse(rules::DEFAULT_USE);
 }
 
+// ---------------- Store-and-forward ขึ้น NETPIE (E4) ----------------
+void test_store_and_forward_backfills_after_netpie_outage() {
+  batches.clear();
+  size_t pub0 = published.size(), udp0 = udpSent.size();
+  mqtt_refuse = true;  // NETPIE ล่ม: หลุดแล้วต่อไม่ติด
+  mqtt_up     = false;
+  uint32_t t0 = fake_ms + 100;
+  runFor(t0, t0 + 30000, -5.0f);  // 30 s
+  TEST_ASSERT_EQUAL_UINT32(pub0, published.size());  // ขึ้น cloud ไม่ได้
+  TEST_ASSERT_TRUE(udpSent.size() > udp0 + 25);      // dashboard บน laptop ยังได้ข้อมูลทุกวินาที
+  TEST_ASSERT_TRUE_MESSAGE(backlog::count >= 6 && backlog::count <= 7, std::to_string(backlog::count).c_str());  // ทุก 5 s
+  TEST_ASSERT_TRUE_MESSAGE(has(udpSent.back(), "\"gw_backlog\":"), udpSent.back().c_str());
+  TEST_ASSERT_EQUAL_UINT32(0, batches.size());
+  uint32_t flushed0 = backlog::flushed;
+
+  mqtt_refuse = false;  // NETPIE กลับมา -> ต่อใหม่ได้ในรอบลองถัดไป (t0+35 s) แล้วส่งย้อนหลังชุดเดียว (ไม่เกิน 8 ตัว)
+  runFor(t0 + 30100, t0 + 36000, -5.0f);
+  TEST_ASSERT_TRUE(mqtt_up);
+  TEST_ASSERT_EQUAL_UINT32(1, batches.size());
+  int stored = backlog::count;  // ยังไม่ลบ รอ ACK
+  const std::string &b = batches[0];
+  TEST_ASSERT_TRUE_MESSAGE(b.rfind("{\"batch\":[{\"data\":{", 0) == 0, b.c_str());
+  TEST_ASSERT_TRUE_MESSAGE(has(b, "],\"merged\":true}"), b.c_str());
+  size_t nData = 0;
+  for (size_t p = b.find("{\"data\":"); p != std::string::npos; p = b.find("{\"data\":", p + 1)) nData++;
+  TEST_ASSERT_EQUAL_UINT32(stored, nData);
+  TEST_ASSERT_TRUE_MESSAGE(has(b, "\"a_pitch\":-5.0"), b.c_str());  // ค่าตอนที่หลุดจริง
+  long ts0 = atol(b.c_str() + b.find("\"ts\":") + 5);              // ตัวแรก = เก่าสุด ย้อนไป ~30 s
+  TEST_ASSERT_TRUE_MESSAGE(ts0 < -25000 && ts0 > -40000, b.c_str());
+  TEST_ASSERT_TRUE(backlog::waiting);
+  TEST_ASSERT_EQUAL_INT(stored, backlog::count);  // ยังไม่ลบจนกว่าจะได้ ACK
+
+  runFor(t0 + 36100, t0 + 42000, 0);  // NETPIE ไม่ตอบใน 5 s -> ส่งชุดเดิมซ้ำ
+  TEST_ASSERT_EQUAL_UINT32(2, batches.size());
+  TEST_ASSERT_EQUAL_UINT32(1, backlog::timeouts);
+
+  // รูปแบบคำตอบจริงจาก NETPIE (จับได้จากบอร์ดจริง)
+  auto resp = [](int total) {
+    return "{\"deviceid\":\"dev\",\"total\":" + std::to_string(total) +
+           ",\"mints\":1795960946297,\"maxts\":1795960964174,\"cid\":null}";
+  };
+  mqttIn("@private/shadow/batch/update/response", resp(stored - 1).c_str());  // NETPIE รับไม่ครบ -> ไม่ลบ
+  TEST_ASSERT_FALSE(backlog::waiting);
+  TEST_ASSERT_EQUAL_INT(stored, backlog::count);
+  runFor(t0 + 42100, t0 + 42100, 0);  // ส่งชุดเดิมใหม่ทันที
+  TEST_ASSERT_EQUAL_UINT32(3, batches.size());
+  TEST_ASSERT_TRUE(backlog::waiting);
+
+  mqttIn("@private/shadow/batch/update/response", resp(stored).c_str());  // ACK ครบ
+  TEST_ASSERT_FALSE(backlog::waiting);
+  TEST_ASSERT_EQUAL_INT(0, backlog::count);
+  TEST_ASSERT_EQUAL_UINT32(flushed0 + stored, backlog::flushed);
+  runFor(t0 + 42200, t0 + 44000, 0);
+  TEST_ASSERT_EQUAL_UINT32(3, batches.size());  // หมดแล้ว ไม่ส่งอีก
+  TEST_ASSERT_FALSE_MESSAGE(has(published.back(), "gw_backlog"), published.back().c_str());
+  mqttIn("@private/shadow/batch/update/response", "{}");  // ACK ซ้ำ/หลงมา ไม่ทำให้ตัวนับเพี้ยน
+  TEST_ASSERT_EQUAL_INT(0, backlog::count);
+}
+
+void test_store_and_forward_ring_keeps_newest_when_full() {
+  Snapshot s = {};
+  uint32_t ow0 = backlog::overwritten;
+  for (int i = 0; i < backlog::SLOTS + 5; i++) {
+    s.t_ms = 1000000 + i * backlog::SAMPLE_MS;
+    s.uptime_s = i;
+    backlog::record(s);
+  }
+  TEST_ASSERT_EQUAL_INT(backlog::SLOTS, backlog::count);
+  TEST_ASSERT_EQUAL_UINT32(ow0 + 5, backlog::overwritten);
+  TEST_ASSERT_EQUAL_UINT32(5, backlog::ring[backlog::head].uptime_s);  // 5 ตัวแรกถูกทับ เหลือช่วงล่าสุด
+  s.t_ms += 100;  // ถี่กว่า SAMPLE_MS -> ไม่เก็บ
+  backlog::record(s);
+  TEST_ASSERT_EQUAL_INT(backlog::SLOTS, backlog::count);
+  backlog::head = backlog::count = 0;  // ล้างไว้ ไม่ให้กระทบ test อื่น
+}
+
 int main(int, char **) {
   UNITY_BEGIN();
   RUN_TEST(test_boot_publishes_gateway_fields_only);
@@ -685,6 +794,7 @@ int main(int, char **) {
   RUN_TEST(test_stop_button_lowers_flag_and_blocks_alert);
   RUN_TEST(test_short_press_resumes_and_needs_5s_again);
   RUN_TEST(test_hold_3s_calibrates_all_nodes_then_resumes);
+  RUN_TEST(test_calibrate_gives_up_after_max_tries_without_ack);
   RUN_TEST(test_isr_catches_quick_tap_and_ignores_release_bounce);
   RUN_TEST(test_notify_json_escape);
   RUN_TEST(test_notify_flag_with_reason_once_per_minute);
@@ -694,5 +804,7 @@ int main(int, char **) {
   RUN_TEST(test_selector_default_ignores_seat_chair_dark);
   RUN_TEST(test_selector_over_udp_enables_chair_and_persists);
   RUN_TEST(test_seat_lean_uses_calibrated_baseline);
+  RUN_TEST(test_store_and_forward_backfills_after_netpie_outage);
+  RUN_TEST(test_store_and_forward_ring_keeps_newest_when_full);
   return UNITY_END();
 }

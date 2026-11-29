@@ -9,13 +9,13 @@
 
 ---
 
-## 1. Unit test อัตโนมัติ (30 test)
+## 1. Unit test อัตโนมัติ (33 test)
 
 ```bash
 pio test -e native      # รันบนคอม ไม่ต้องมีบอร์ด (Arduino/ESP-IDF ถูกแทนด้วย stub ใน test/stubs/)
 ```
 CI (`.github/workflows/ci.yml`) รันทุกครั้งที่ push พร้อม build firmware ทั้ง 3 บอร์ดและสแกน secret
-ผลล่าสุด: **30/30 ผ่าน** (29 พ.ย. 2026)
+ผลล่าสุด: **33/33 ผ่าน** (29 พ.ย. 2026)
 
 | กลุ่ม | Test (`test/test_gateway/test_main.cpp`) | ตรวจอะไร |
 |---|---|---|
@@ -31,14 +31,15 @@ CI (`.github/workflows/ci.yml`) รันทุกครั้งที่ push 
 | | `test_too_close_raises_flag_without_node` | ใกล้จอยกธงได้แม้ไม่มี node |
 | PIR (E2) | `test_pir_interrupt_marks_motion_for_hold_time` | ISR นับครั้งเดียวเมื่อสัญญาณเด้ง, ถือว่ามีคน 30 s |
 | | `test_pir_level_polled_even_if_interrupt_missed` | ขอบ ISR หลุดยังอ่านระดับจาก loop ได้ |
-| AI | `test_subscribes_to_ai_topic_on_connect` | subscribe `@msg/ai` |
+| AI | `test_subscribes_to_ai_topic_on_connect` | subscribe `@msg/ai` และ `@private/#` (ACK ของ batch) |
 | | `test_ai_bad_raises_flag_then_ignored_when_stale` | AI ไม่ดี 5 s → ธงขึ้น, AI เงียบ 5 s → ไม่เอามาคิด |
 | | `test_ai_ignores_malformed_and_other_topics` | ข้อความเสีย / topic อื่นไม่ทำให้พัง |
 | | `test_ai_over_udp_raises_flag_without_netpie` | ผล AI ทาง UDP ยกธงได้, ข้อความแปลกไม่พัง |
 | | `test_laptop_hello_gets_unicast_when_broadcast_blocked` | hello → gateway ส่ง unicast, laptop เงียบ 15 s → เลิก |
 | ปุ่มหยุด (M7) | `test_stop_button_lowers_flag_and_blocks_alert` | ธงขึ้นอยู่ กดแล้วลง, ไม่ยกอีกขณะหยุด |
 | | `test_short_press_resumes_and_needs_5s_again` | กดอีกครั้งทำงานต่อ ต้องครบ 5 s ใหม่ |
-| | `test_hold_3s_calibrates_all_nodes_then_resumes` | กดค้าง 3 s ส่ง CMD_CALIBRATE 3 รอบ id เดียว, ทำงานต่อหลัง 5 s |
+| | `test_hold_3s_calibrates_all_nodes_then_resumes` | กดค้าง 3 s ส่ง CMD_CALIBRATE id เดียวซ้ำทุก 250 ms จนได้ ACK (ACK id เก่า / magic ผิดไม่นับ), ทำงานต่อหลัง 5 s |
+| ACK (E4) | `test_calibrate_gives_up_after_max_tries_without_ack` | node ไม่ตอบ → ส่งครบ 8 ครั้งแล้วเลิก นับ `cmdNoAck`, ระบบทำงานต่อ |
 | | `test_isr_catches_quick_tap_and_ignores_release_bounce` | แตะเร็วจับได้, เด้งตอนปล่อยไม่นับ |
 | Discord (M6) | `test_boot_queues_discord_message` | ข้อความบูต + สาเหตุที่บูต |
 | | `test_notify_json_escape` | escape `"` `\` และอักขระควบคุม, ภาษาไทยผ่าน |
@@ -49,6 +50,8 @@ CI (`.github/workflows/ci.yml`) รันทุกครั้งที่ push 
 | Selector | `test_selector_default_ignores_seat_chair_dark` | แหล่งที่ไม่เลือกไม่ยกธง แต่ยังส่ง `gw_why` |
 | | `test_selector_over_udp_enables_chair_and_persists` | ตั้งผ่าน UDP, ค่าเกินช่วงถูกปฏิเสธ, จำใน NVS ข้ามรีบูต |
 | | `test_seat_lean_uses_calibrated_baseline` | นั่งเอียงเทียบท่าตอน calibrate |
+| Store-and-forward (E4) | `test_store_and_forward_backfills_after_netpie_outage` | NETPIE ล่ม 30 s: พักทุก 5 s, UDP ยังส่ง, ต่อได้ส่ง batch พร้อม `ts` ย้อนหลังจริง, ไม่มี ACK 5 s ส่งซ้ำ, `total` ไม่ครบไม่ลบ, ACK ครบแล้วลบหมด |
+| | `test_store_and_forward_ring_keeps_newest_when_full` | buffer เต็มทับตัวเก่าสุด, ถี่กว่า 5 s ไม่เก็บ |
 
 ---
 
@@ -108,19 +111,22 @@ CI (`.github/workflows/ci.yml`) รันทุกครั้งที่ push 
 | F-13 | Gateway ดับชั่วคราว (node ฝั่งเดียวยังเปิด) | กด reset gateway ค้าง 8 s แล้วปล่อย | Node A ส่งไม่ถึง 15 ครั้ง → สแกน channel ใหม่ → ส่งต่อได้เอง | ✅ 29 พ.ย. (สแกน 6.6 s แล้วกลับมาส่ง 100%) |
 
 
-## 4.1 Embedded Engineering Depth (E1, E5, E6)
+## 4.1 Embedded Engineering Depth (E1, E4, E5, E6)
 
 | ID | กรณี | ขั้นตอน | คาดหวัง | ผล |
 |---|---|---|---|---|
 | D-01 | E1 รอบ IMU สม่ำเสมอ | ดู `imu max gap` ใน Serial ของ Node A | ≈ 10 ms ทุกรอบ | ✅ 29 พ.ย. (10.0 ms) |
 | D-02 | E1 งานช้าไม่บล็อก IMU | ทำ F-13 (comms task สแกน channel ~6 s) | `imu max gap` ยังใกล้ 10 ms | ✅ 29 พ.ย. (10.7 ms ระหว่างสแกน 6.6 s) |
-| D-03 | E1 calibrate ผ่าน event group | กดปุ่ม BOOT ที่ Node A / กดปุ่ม gateway ค้าง 3 s | `[CAL] ...` ทำงาน, มุมกลับเป็น 0° | ⏳ (ยังไม่ได้ลองหลังแยก task) |
+| D-03 | E1 calibrate ผ่าน event group | กดปุ่ม BOOT ที่ Node A / กดปุ่ม gateway ค้าง 3 s | `[CAL] ...` ทำงาน, มุมกลับเป็น 0° | ✅ 29 พ.ย. (กดปุ่ม gateway: Node A รับทาง event group, calibrate เสร็จใน 2.3 s) |
 | D-04 | E1 I2C mutex | เปิดทิ้ง ≥ 10 นาที (imu กับ light ใช้สาย I2C ร่วมกัน) | ไม่มี `read failing`, lux และมุมไม่กระโดด | ⏳ |
 | D-05 | E5 MQTT over TLS | บูต gateway ดู Serial | `connecting to NETPIE ... OK` ที่พอร์ต 8883, publish ทุก 1 s | ✅ 29 พ.ย. (~1.3 s) |
 | D-06 | E5 ตรวจ cert จริง | ใส่ root CA ผิดใน `include/netpie_ca.h` แล้ว upload | ต่อ NETPIE ไม่ได้ (พิสูจน์ว่าไม่ได้ `setInsecure`) | ⏳ |
 | D-07 | E5 ไม่มี secret ใน repo | ดูผล CI job `secret-scan` (gitleaks) | ผ่าน | ✅ (CI ทุก push) |
 | D-08 | E6 OTA | `pio run -e gateway_ota -t upload --upload-port <IP>` | อัปโหลดผ่าน Wi-Fi, บอร์ดรีบูตเป็นรุ่นใหม่, ธงลงระหว่างอัปเดต | ✅ 29 พ.ย. (อัปโหลด ~1 MB ผ่าน Wi-Fi `Result: OK`, gateway รีบูตทันทีและกลับมาต่อ NETPIE + node ครบ) |
 | D-09 | E6 รหัสผิด | ใส่ `OTA_PASSWORD` ผิดใน `secrets.h` แล้ว upload OTA | `Authenticating...FAIL` ไม่มีการเขียน firmware | ⏳ |
+| D-10 | E4 ACK ของคำสั่ง | กดปุ่ม gateway ค้าง 3 s (node ทั้งสองเปิด) | `[CAL] node A ACK (try 1, ...)`, `[CAL] node B ACK ...` ไม่ส่งซ้ำหลังได้ ACK | ✅ 29 พ.ย. (ทั้งสอง node ACK ครั้งแรก 22 ms, ไม่มีส่งซ้ำ, ทำงานต่อที่ 5 s) |
+| D-11 | E4 node ไม่ตอบ | ถอดไฟ Node B แล้วกดค้าง 3 s ภายใน 3 s | Node A ACK, `[CAL] node B NO ACK after 8 tries` แล้วหยุดส่ง | ⏳ |
+| D-12 | E4 store-and-forward | ทำให้ gateway หลุด NETPIE (ปิดเน็ตมือถือ หรือแย่ง Client ID) 30–45 s แล้วคืน | `[SAF] ... stored`, ต่อได้ → `sent N` → `NETPIE ACK: N record(s) stored (span ...)` เหลือ 0, feed มีข้อมูลช่วงที่หลุด | ✅ 29 พ.ย. (หลุด 45 s แบบขาด ๆ ติด ๆ: เก็บ 6 ชุด, batch ค้างกลางทาง 8 ครั้งไม่หาย, ACK `total` 6 span 30 s) |
 
 ---
 

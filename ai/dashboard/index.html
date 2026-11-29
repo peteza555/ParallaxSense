@@ -254,7 +254,8 @@ function render(s) {
   const banner = $("banner");
   let msg = "";
   if (!s.gw_online) msg = "ไม่ได้รับข้อมูลจาก gateway ทาง Wi-Fi — laptop กับ gateway ต้องต่อ hotspot เดียวกัน, กด Allow ให้ Python ใน Windows Firewall หรือรันด้วย --gateway <IP ของ gateway>";
-  else if (s.netpie === 0) msg = "gateway ต่อ NETPIE ไม่ได้ ข้อมูลยังไม่ขึ้น cloud (dashboard นี้ยังใช้ได้ตามปกติ)";
+  else if (s.netpie === 0) msg = `gateway ต่อ NETPIE ไม่ได้ — เก็บข้อมูลพักไว้แล้ว ${gw.gw_backlog || 0} ชุด จะส่งย้อนหลังเมื่อต่อได้ (dashboard นี้ยังใช้ได้ตามปกติ)`;
+  else if (gw.gw_backlog) msg = `กำลังส่งข้อมูลย้อนหลังขึ้น NETPIE เหลือ ${gw.gw_backlog} ชุด`;
   banner.textContent = msg;
   banner.classList.toggle("show", !!msg);
 
@@ -382,7 +383,7 @@ function fmtUptime(sec) {
 
 function renderHealth(s, gw, ai, aiFresh) {
   const rows = [
-    ["Gateway (ESP32)", s.gw_online, null, null, null, s.gw_online ? `HC-SR04 + PIR + servo · ${(s.link || {}).gw_ip || ""} · cloud ${s.netpie ? "ต่ออยู่" : "หลุด"}` : "ไม่ได้รับข้อมูลทาง Wi-Fi"],
+    ["Gateway (ESP32)", s.gw_online, null, null, null, s.gw_online ? `HC-SR04 + PIR + servo · ${(s.link || {}).gw_ip || ""} · cloud ${s.netpie ? "ต่ออยู่" : "หลุด"}${gw.gw_backlog ? ` · รอส่งย้อนหลัง ${gw.gw_backlog} ชุด` : ""}` : "ไม่ได้รับข้อมูลทาง Wi-Fi"],
   ];
   for (const [k, name, what] of [["a", "Node A คอ (ESP32)", "MPU6050 + แสง"], ["b", "Node B เก้าอี้ (ESP32)", "MPU6050 + FSR ×2"]]) {
     if (gw[k + "_online"] == null) { rows.push([name, null, null, null, null, s.gw_online ? "gateway ยังไม่เคยได้ยิน" : "—"]); continue; }

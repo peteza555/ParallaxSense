@@ -52,3 +52,20 @@ typedef struct __attribute__((packed)) {
 } GatewayCommand;
 
 static_assert(sizeof(GatewayCommand) != sizeof(NodePacket), "message types are told apart by length");
+
+// ---------------- ACK ของคำสั่ง: node -> gateway (E4) ----------------
+// node ตอบทุกครั้งที่ได้คำสั่ง (ซ้ำก็ตอบ เผื่อ ACK รอบก่อนหล่น) แต่ทำงานแค่ครั้งเดียวต่อ cmd_id
+// gateway ส่งคำสั่งซ้ำเฉพาะ node ที่ยังไม่ตอบ จนกว่าจะได้ ACK หรือครบจำนวนครั้ง
+// ต่างจาก ACK ของ ESP-NOW เอง (onSent) ที่บอกแค่ว่าวิทยุอีกฝั่งรับ frame ได้ ไม่ได้บอกว่าโปรแกรมรับคำสั่งแล้ว
+#define ACK_MAGIC 0xA5
+
+typedef struct __attribute__((packed)) {
+  uint8_t  version;  // = CMD_VERSION
+  uint8_t  magic;    // = ACK_MAGIC
+  uint8_t  node_id;  // NodeId ของผู้ตอบ
+  uint8_t  cmd;      // CommandId ที่รับ
+  uint32_t cmd_id;   // cmd_id ที่รับ
+} CommandAck;
+
+static_assert(sizeof(CommandAck) != sizeof(NodePacket) && sizeof(CommandAck) != sizeof(GatewayCommand),
+              "message types are told apart by length");

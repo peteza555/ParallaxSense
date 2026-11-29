@@ -42,10 +42,12 @@ static const uint32_t IMU_REINIT_AFTER   = 50;     // อ่าน IMU พลา
 //   attitudeBox / lightBox : queue ยาว 1 แบบ mailbox (xQueueOverwrite / xQueuePeek) = ค่าล่าสุดเสมอ ไม่ต้องรอคิว
 //   i2cMutex               : MPU6050 กับ BH1750 ใช้สาย I2C ร่วมกัน -> ห้ามสอง task คุยพร้อมกัน
 //   events                 : event group สั่ง calibrate จาก ISR ปุ่ม BOOT (CAL_BUTTON) และคำสั่ง gateway (CAL_GATEWAY)
+//   task notification      : onRecv ปลุก comms ให้ตอบ ACK ของคำสั่งทันที ไม่ต้องรอรอบ 200 ms (E4)
 namespace rtos {
 const UBaseType_t PRIO_IMU = 3, PRIO_COMMS = 2, PRIO_LIGHT = 1;
 const EventBits_t CAL_BUTTON = 1 << 0, CAL_GATEWAY = 1 << 1;
 
+TaskHandle_t       comms       = nullptr;
 SemaphoreHandle_t  i2cMutex    = nullptr;
 EventGroupHandle_t events      = nullptr;
 QueueHandle_t      attitudeBox = nullptr;
@@ -455,6 +457,8 @@ void onSent(const uint8_t *mac, esp_now_send_status_t status) {
 
 // คำสั่งจาก gateway (ทิศกลับของ ESP-NOW): รับเฉพาะจาก GATEWAY_MAC แล้วแค่ตั้ง flag ให้ loop ทำต่อ
 static volatile uint32_t lastCmdId = 0;
+static volatile uint32_t ackId = 0;   // E4: cmd_id ที่ต้องตอบ ACK (0 = ไม่มี) comms task เป็นคนส่ง
+static volatile uint8_t  ackCmd = 0;
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
 void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
@@ -465,7 +469,11 @@ void onRecv(const uint8_t *mac, const uint8_t *data, int len) {
   if (len != (int)sizeof(GatewayCommand) || memcmp(mac, gatewayMac, 6) != 0) return;
   GatewayCommand c;
   memcpy(&c, data, sizeof(c));
-  if (c.version != CMD_VERSION || c.magic != CMD_MAGIC || c.cmd_id == lastCmdId) return;  // ส่งซ้ำ = ทำครั้งเดียว
+  if (c.version != CMD_VERSION || c.magic != CMD_MAGIC || c.cmd_id == 0) return;
+  ackCmd = c.cmd;
+  ackId  = c.cmd_id;                  // ตอบทุกครั้ง แม้เป็นคำสั่งซ้ำ (ACK รอบก่อนอาจหล่น)
+  if (rtos::comms) xTaskNotifyGive(rtos::comms);  // ปลุก comms ให้ส่ง ACK (callback อยู่ใน Wi-Fi task ไม่ใช่ ISR)
+  if (c.cmd_id == lastCmdId) return;  // ส่งซ้ำ = ทำครั้งเดียว
   lastCmdId = c.cmd_id;
   if (c.cmd == CMD_CALIBRATE && rtos::events) xEventGroupSetBits(rtos::events, rtos::CAL_GATEWAY);  // callback อยู่ใน Wi-Fi task
 }
@@ -555,12 +563,30 @@ void lightTask(void *) {
   }
 }
 
+// E4: ส่ง ACK ของคำสั่งล่าสุดกลับไป gateway
+void sendPendingAck() {
+  uint32_t id = ackId;
+  if (!id) return;
+  ackId = 0;
+  CommandAck ack = {CMD_VERSION, ACK_MAGIC, NODE_A, ackCmd, id};
+  esp_now_send(gatewayMac, (const uint8_t *)&ack, sizeof(ack));
+}
+
 // comms (prio 2): ทุก 200 ms อ่านค่าล่าสุดจาก mailbox (xQueuePeek ไม่ดึงออก) -> ส่ง ESP-NOW, สแกนใหม่เมื่อส่งไม่ถึง
+// ระหว่างรอรอบถัดไป: รอ task notification จาก onRecv แทน vTaskDelayUntil -> มีคำสั่งเข้ามาก็ตอบ ACK ได้ทันที
 void commsTask(void *) {
+  const TickType_t period = pdMS_TO_TICKS(SEND_INTERVAL_MS);
   uint32_t   seq = 0, lastStatsMs = 0;
-  TickType_t wake = xTaskGetTickCount();
+  TickType_t next = xTaskGetTickCount() + period;
   for (;;) {
-    vTaskDelayUntil(&wake, pdMS_TO_TICKS(SEND_INTERVAL_MS));
+    TickType_t left = next - xTaskGetTickCount();
+    if ((int32_t)left > 0) {
+      if (ulTaskNotifyTake(pdTRUE, left)) sendPendingAck();  // ถูกปลุกก่อนถึงรอบ = มีคำสั่ง
+      continue;                                              // วนกลับไปเช็กเวลาที่เหลือ
+    }
+    next += period;
+    if ((int32_t)(xTaskGetTickCount() - next) > 0) next = xTaskGetTickCount() + period;  // ช้าไปหลายรอบ (เช่นสแกน) ไม่ไล่ส่งย้อน
+    sendPendingAck();
     rtos::Attitude     a = {0, 0, 0, false};
     rtos::LightReading l = {0, false};
     xQueuePeek(rtos::attitudeBox, &a, 0);
@@ -584,7 +610,7 @@ void commsTask(void *) {
       consecutiveFail = 0;
       Serial.println("[NOW] gateway unreachable -> rescan channel");
       tuneToGatewayChannel();
-      wake = xTaskGetTickCount();
+      next = xTaskGetTickCount() + period;
     }
 
     if (nowMs - lastStatsMs >= STATS_INTERVAL_MS) {
@@ -645,7 +671,7 @@ void setup() {
 
   // core 1 (APP CPU) ทั้งหมด: core 0 เป็นของ Wi-Fi/ESP-NOW stack
   xTaskCreatePinnedToCore(imuTask, "imu", 4096, nullptr, rtos::PRIO_IMU, nullptr, 1);
-  xTaskCreatePinnedToCore(commsTask, "comms", 6144, nullptr, rtos::PRIO_COMMS, nullptr, 1);
+  xTaskCreatePinnedToCore(commsTask, "comms", 6144, nullptr, rtos::PRIO_COMMS, &rtos::comms, 1);
   xTaskCreatePinnedToCore(lightTask, "light", 3072, nullptr, rtos::PRIO_LIGHT, nullptr, 1);
   Serial.printf("[RTOS] tasks: imu prio %u (10 ms) | comms prio %u (200 ms) | light prio %u (200 ms)\n",
                 (unsigned)rtos::PRIO_IMU, (unsigned)rtos::PRIO_COMMS, (unsigned)rtos::PRIO_LIGHT);
