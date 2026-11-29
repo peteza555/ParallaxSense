@@ -2,7 +2,7 @@
 
 ขั้นตอน:  MediaPipe Pose (pre-trained) หาจุดบนร่างกาย -> แปลงเป็น feature ที่ไม่ขึ้นกับขนาดภาพ
           -> โมเดล RandomForest ที่เทรนจากข้อมูลของผู้ใช้เอง ตัดสิน good / bad + ความมั่นใจ
-          -> ส่งผลขึ้น NETPIE: @msg/ai (ให้ gateway คุม servo = closed loop, M4) และ shadow ของ device AI
+          -> ส่งผลตรงถึง gateway ทาง Wi-Fi (UDP, closed loop M4) + (ถ้ามี ai/.env) ขึ้น NETPIE @msg/ai และ shadow ของ device AI
 ภาพจากกล้องไม่ถูกส่งออกจากเครื่อง ส่งแค่ผลลัพธ์ที่เป็นตัวเลข
 
 คำสั่ง (รันจากโฟลเดอร์โปรเจกต์):
@@ -12,8 +12,10 @@
   ai/.venv/Scripts/python ai/posture_ai.py collect bad        อัดท่านั่งไม่ดี: ก้ม / ห่อไหล่ / เอียง / ชิดจอ
   ai/.venv/Scripts/python ai/posture_ai.py train              เทรน + รายงาน accuracy -> ai/model/
   ai/.venv/Scripts/python ai/posture_ai.py run                ใช้งานจริง + ส่งขึ้น NETPIE (ถ้ามี ai/.env)
+                                                             + เปิด dashboard http://127.0.0.1:8000 (ภาพกล้อง + ข้อมูลทุก node)
 ตัวเลือก: --cam N (index กล้อง), --secs N (เวลาอัด), --who NAME (ชื่อโฟลเดอร์ข้อมูล; ค่าเริ่มต้น = git user.name),
-          --no-window
+          --no-window, --no-dash, --port N, --lan (ให้มือถือใน hotspot เปิด dashboard ได้),
+          --gateway IP (ถ้า hotspot บล็อก broadcast)
 
 ช่วยกันเก็บข้อมูลหลายคน: git pull -> collect good/bad -> git add ai/data/<ชื่อตัวเอง>/ -> commit -> push
 train ใช้ข้อมูลของทุกคนใน ai/data/ และรายงาน accuracy กับ "คนที่โมเดลไม่เคยเห็น" ด้วย
@@ -397,14 +399,108 @@ def load_env():
     return env
 
 
+class LocalLink:
+    """ลิงก์ตรงกับ gateway ใน hotspot เดียวกัน (UDP) — ไม่ต้องผ่าน cloud ไม่ต้องมี device NETPIE ของ laptop
+
+    รับ: gateway broadcast JSON ข้อมูลทั้งหมดทุก 1 วินาทีมาที่ port 4210 -> dashboard และได้ IP ของ gateway มาเอง
+    ส่ง: ผล AI {"bad","p","present"} ไปที่ IP ของ gateway port 4211 -> gateway ยกธง (closed loop, M4)
+    hotspot บางรุ่นบล็อก broadcast -> ใช้ --gateway <IP ที่ Serial ของ gateway พิมพ์ตอนบูต>
+    """
+
+    RX_PORT, GW_PORT = 4210, 4211
+    STALE_S = 5
+
+    def __init__(self, on_gw=None, gateway_ip: str | None = None):
+        import socket
+        import threading
+
+        self.on_gw = on_gw
+        self.gw_ip, self.fixed = gateway_ip, bool(gateway_ip)
+        self.last_rx, self.rx, self.tx = 0.0, 0, 0
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self.sock.bind(("", self.RX_PORT))
+        except OSError as e:
+            print(f"[LAN] cannot listen on UDP {self.RX_PORT} ({e}) -> dashboard gets no gateway data")
+            return
+        threading.Thread(target=self._rx_loop, name="lan-rx", daemon=True).start()
+        threading.Thread(target=self._discover_loop, name="lan-find", daemon=True).start()
+        where = f"gateway {self.gw_ip}" if self.fixed else "gateway (broadcast + scan this /24)"
+        print(f"[LAN] listening for {where} on UDP {self.RX_PORT} (Windows Firewall asks once -> Allow)")
+
+    def _discover_loop(self):
+        """hotspot หลายรุ่นบล็อก broadcast: ถ้ายังไม่ได้ยิน gateway ให้ส่ง hello แบบ unicast ไล่ทุก IP ในวง /24
+        gateway ได้ hello แล้วจะจำ IP ของ laptop และส่งข้อมูลตรงมาทุก 1 วินาที"""
+        hello = b'{"hello":1}'
+        while True:
+            if not self.ok:
+                if self.fixed:
+                    targets = [self.gw_ip]
+                else:
+                    me = lan_ip()
+                    base = me.rsplit(".", 1)[0]
+                    targets = [f"{base}.{i}" for i in range(1, 255) if f"{base}.{i}" != me] if me != "127.0.0.1" else []
+                for ip in targets:
+                    try:
+                        self.sock.sendto(hello, (ip, self.GW_PORT))
+                    except OSError:
+                        pass
+            time.sleep(3)
+
+    def _rx_loop(self):
+        while True:
+            try:
+                data, (ip, _port) = self.sock.recvfrom(4096)
+                msg = json.loads(data)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(msg, dict) or msg.get("app") != "parallaxsense":
+                continue  # ข้อความอื่นในวง Wi-Fi
+            if not self.fixed and ip != self.gw_ip:
+                print(f"[LAN] gateway found at {ip}")
+                self.gw_ip = ip
+            self.last_rx = time.time()
+            self.rx += 1
+            if self.on_gw:
+                self.on_gw(data)
+
+    @property
+    def ok(self) -> bool:
+        return time.time() - self.last_rx < self.STALE_S
+
+    def send_use(self, mask: int) -> bool:
+        """selector จาก dashboard: บอก gateway ว่าใช้ข้อมูลไหนตัดสินท่านั่ง (gateway จำใน NVS)"""
+        if not self.gw_ip:
+            return False
+        try:
+            self.sock.sendto(json.dumps({"use": int(mask)}).encode(), (self.gw_ip, self.GW_PORT))
+            return True
+        except OSError:
+            return False
+
+    def send_ai(self, bad, prob, present) -> bool:
+        if not self.gw_ip:
+            return False  # ยังไม่ได้ยิน gateway
+        msg = json.dumps({"bad": int(bad), "p": round(prob, 3), "present": int(present)}, separators=(",", ":"))
+        try:
+            self.sock.sendto(msg.encode(), (self.gw_ip, self.GW_PORT))
+            self.tx += 1
+            return True
+        except OSError:
+            return False
+
+
 class Netpie:
+    """(ไม่บังคับ) ส่งผล AI ขึ้น NETPIE ด้วย device ของ laptop เอง — ถ้าไม่มี ai/.env ก็ข้าม ผลยังไปถึง gateway ทาง LocalLink"""
+
     def __init__(self, env):
         import paho.mqtt.client as mqtt
 
         self.ok = False
         cid = env.get("NETPIE_CLIENT_ID")
         if not cid:
-            print("[NETPIE] ai/.env not found -> offline mode (copy ai/.env.example to ai/.env)")
+            print("[NETPIE] no ai/.env -> skip cloud (AI results still reach the gateway over Wi-Fi)")
             self.c = None
             return
         try:
@@ -454,7 +550,19 @@ def cmd_run(args):
     model[-1].set_params(n_jobs=1)  # ทำนายทีละเฟรม: ใช้หลาย thread กลับช้ากว่า (overhead ~40 ms)
     print(f"[RUN] model trained at {bundle['trained_at']}  (q / ESC to quit)")
 
-    cap, det, net = open_camera(args.cam), PoseDetector(), Netpie(load_env())
+    dash = None
+    if not args.no_dash:
+        from dashboard import Dashboard
+
+        dash = Dashboard("0.0.0.0" if args.lan else "127.0.0.1", args.port)
+        dash.start()
+        if args.lan:
+            print(f"[DASH] on your phone (same hotspot): http://{lan_ip()}:{args.port}")
+    cap, det = open_camera(args.cam), PoseDetector()
+    link = LocalLink(on_gw=dash.update_gw if dash else None, gateway_ip=args.gateway)
+    if dash:
+        dash.on_use = link.send_use
+    net = Netpie(load_env())
     win = not args.no_window
     lat, hist = Latency(), deque(maxlen=SMOOTH_FRAMES)
     bad, present, last_seen, last_pub, last_log = False, False, 0.0, 0.0, time.time()
@@ -489,12 +597,17 @@ def cmd_run(args):
 
             if now - last_pub >= PUBLISH_EVERY_S:
                 last_pub = now
-                net.publish(bad, prob, present, fps)
+                link.send_ai(bad, prob, present)  # ตรงถึง gateway ทาง Wi-Fi (closed loop)
+                net.publish(bad, prob, present, fps)  # cloud (ถ้ามี ai/.env)
             if now - last_log >= 10:
                 last_log = now
-                print(f"[RUN] {'BAD' if bad else 'good'} p_bad={prob:.2f} present={int(present)} fps={fps:.1f} | latency {lat.summary()} | netpie={'on' if net.ok else 'off'}")
+                print(f"[RUN] {'BAD' if bad else 'good'} p_bad={prob:.2f} present={int(present)} fps={fps:.1f} | latency {lat.summary()} | gateway={'on ' + str(link.gw_ip) if link.ok else 'off'} sent={link.tx} | netpie={'on' if net.ok else 'off'}")
 
-            if win:
+            if dash:
+                dash.set_link(gw_ip=link.gw_ip, ai_sent=link.tx, ai_netpie=net.ok)
+                dash.update_ai(bad=bool(bad), p_bad=round(prob, 3), present=bool(present), fps=round(fps, 1),
+                               latency_ms=round(lat.v[-1], 1), model_trained_at=bundle["trained_at"])
+            if win or dash:
                 img = frame.copy()
                 draw_pose(img, lms)
                 img = cv2.flip(img, 1)
@@ -504,7 +617,9 @@ def cmd_run(args):
                     put(img, f"BAD POSTURE  {prob * 100:.0f}%", 40, (0, 0, 255), 1.1)
                 else:
                     put(img, f"GOOD  {(1 - prob) * 100:.0f}%", 40, (0, 200, 0), 1.1)
-                put(img, f"fps {fps:.1f} | {lat.v[-1]:.0f} ms | NETPIE {'on' if net.ok else 'off'}", img.shape[0] - 15, scale=0.55)
+                put(img, f"fps {fps:.1f} | {lat.v[-1]:.0f} ms | gateway {'on' if link.ok else 'off'}", img.shape[0] - 15, scale=0.55)
+                if dash:
+                    dash.update_frame(img)
                 if not show(win, img):
                     break
     except KeyboardInterrupt:
@@ -514,7 +629,23 @@ def cmd_run(args):
         cap.release()
         det.close()
         net.close()
+        if dash:
+            dash.stop()
         cv2.destroyAllWindows()
+
+
+def lan_ip() -> str:
+    """IP ของ laptop ในวง hotspot (ไม่ได้ส่งข้อมูลออกจริง แค่ให้ OS เลือก interface)"""
+    import socket
+
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
 
 
 def main():
@@ -526,6 +657,10 @@ def main():
     ap.add_argument("--who", help="collect: name of your data folder (default: git user.name)")
     ap.add_argument("--no-window", action="store_true", help="do not open a preview window")
     ap.add_argument("--max-secs", type=int, default=0, help="run: stop after N seconds (0 = until q/ESC)")
+    ap.add_argument("--no-dash", action="store_true", help="run: do not start the web dashboard")
+    ap.add_argument("--port", type=int, default=8000, help="run: dashboard port (default 8000)")
+    ap.add_argument("--lan", action="store_true", help="run: let phones on the same hotspot open the dashboard")
+    ap.add_argument("--gateway", help="run: gateway IP if the hotspot blocks broadcast (shown on gateway Serial at boot)")
     args = ap.parse_args()
     if args.cmd == "collect" and not args.label:
         ap.error("collect needs a label: good or bad")

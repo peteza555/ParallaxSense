@@ -24,6 +24,7 @@
 #include <esp_arduino_version.h>  // ESP_ARDUINO_VERSION_MAJOR (แยก API core 2.x / 3.x)
 #endif
 #include <PubSubClient.h>
+#include <Preferences.h>  // NVS: จำค่า selector ข้ามการรีบูต
 #ifndef PIO_UNIT_TESTING
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
@@ -59,6 +60,9 @@ static const char    *MQTT_HOST           = "mqtt.netpie.io";
 static const uint16_t MQTT_PORT           = 1883;   // checkpoint ใช้ plain ก่อน; ทำ E5 ค่อยเปลี่ยนเป็น 1884 + TLS
 static const char    *TOPIC_SHADOW        = "@shadow/data/update";
 static const char    *TOPIC_AI            = "@msg/ai";  // ผลจาก ai/posture_ai.py บน laptop (device อื่นใน Group เดียวกัน)
+// ลิงก์ตรงกับ laptop ใน hotspot เดียวกัน (UDP) ไม่ต้องผ่าน cloud ไม่ต้องมี device NETPIE ของ laptop
+static const uint16_t LOCAL_TX_PORT       = 4210;   // gateway broadcast ข้อมูลทั้งหมดทุก 1 s -> dashboard
+static const uint16_t LOCAL_RX_PORT       = 4211;   // laptop ส่งผล AI {"bad":..,"p":..,"present":..} มาที่นี่
 static const uint32_t AI_TIMEOUT_MS       = 5000;       // ไม่ได้ยิน AI เกินนี้ = ไม่เอาผล AI มาคิด
 static const int      MAX_NODES           = 4;
 
@@ -255,6 +259,76 @@ void idle() {
 //                          ครบ CAL_PAUSE_MS แล้วกลับมาทำงานเอง (กดอีกครั้งระหว่างนั้น = ยกเลิก ไม่กลับมาเอง)
 // ISR จดแค่เวลาขอบกด งานจริงทำใน loop (deferred processing) — servo ถูกสั่งจาก loop เท่านั้น
 // ถึง loop จะค้างอยู่ (เช่นรอต่อ MQTT) ธงก็เริ่มขยับใหม่ไม่ได้ก่อนที่ปุ่มจะถูกอ่าน
+// ---------------- เลือกข้อมูลที่ใช้ตัดสินท่านั่ง (selector) ----------------
+// แต่ละแหล่งเปิด/ปิดได้จาก dashboard บน laptop (UDP {"use":mask}) ค่าเก็บใน NVS ไม่หายตอนรีบูต
+// ทุกแหล่งยังคำนวณและส่งขึ้น dashboard/NETPIE เสมอ (gw_why) แค่แหล่งที่ปิดไม่ถูกนับตอนตัดสินยกธง
+namespace rules {
+enum Src : uint8_t {
+  NECK  = 1 << 0,  // Node A: คอก้ม/เงยเกิน SLOUCH_PITCH_DEG
+  DIST  = 1 << 1,  // HC-SR04: ใกล้จอเกิน TOO_CLOSE_CM
+  AI    = 1 << 2,  // กล้องบน laptop: AI บอกว่าท่าไม่ดี
+  SEAT  = 1 << 3,  // Node B FSR: น้ำหนักซ้าย/ขวาต่างจากตอน calibrate เกิน SEAT_LEAN_DELTA
+  CHAIR = 1 << 4,  // Node B IMU: เก้าอี้เอน/โยกเกิน CHAIR_TILT_DEG
+  DARK  = 1 << 5,  // Node A BH1750: แสงน้อยกว่า DARK_LUX
+};
+const uint8_t ALL = NECK | DIST | AI | SEAT | CHAIR | DARK;
+const uint8_t DEFAULT_USE = NECK | DIST | AI;
+
+const float SEAT_MIN_PCT    = 10.0f;  // FSR สองแผ่นรวมกันเกินนี้ = มีคนนั่ง (FSR อ่านได้ไม่ถึง 100% ก็ใช้ได้)
+const float SEAT_LEAN_DELTA = 0.30f;  // สัดส่วนน้ำหนักฝั่ง FSR1 ต่างจากตอน calibrate เกินนี้ = นั่งเอียง
+const float CHAIR_TILT_DEG  = 15.0f;
+const float DARK_LUX        = 50.0f;
+
+uint8_t use      = DEFAULT_USE;
+float   seatBase = 0.5f;  // สัดส่วน FSR1/(FSR1+FSR2) ตอนนั่งตรง (ได้ตอน calibrate) ค่าเริ่มต้น = สมดุล
+Preferences prefs;
+
+const char *name(uint8_t bit) {
+  switch (bit) {
+    case NECK: return "คอก้ม"; case DIST: return "ใกล้จอ"; case AI: return "AI กล้อง";
+    case SEAT: return "นั่งเอียง"; case CHAIR: return "เก้าอี้เอน/โยก"; case DARK: return "ที่มืด";
+    default: return "?";
+  }
+}
+
+void begin() {
+  prefs.begin("parallax", false);
+  use = prefs.getUChar("use", DEFAULT_USE) & ALL;
+  Serial.printf("[RULES] posture decided by mask 0x%02X\n", use);
+}
+
+// คืน true ถ้าเปลี่ยนจริง
+bool setUse(uint8_t m) {
+  m &= ALL;
+  if (m == use) return false;
+  use = m;
+  prefs.putUChar("use", use);
+  Serial.printf("[RULES] mask -> 0x%02X\n", use);
+  return true;
+}
+
+bool nodeFresh(const NodeState &n, uint32_t now) { return n.seen && now - n.last_rx_ms < NODE_TIMEOUT_MS; }
+
+// FSR ของ Node B: คืน true ถ้ามีคนนั่ง พร้อมสัดส่วนน้ำหนักฝั่ง FSR1
+bool seat(uint32_t now, float &ratio) {
+  const NodeState &b = nodes[NODE_B];
+  if (!nodeFresh(b, now) || !(b.last.flags & FLAG_FSR_OK)) return false;
+  float total = b.last.fsr1 + b.last.fsr2;
+  if (total < SEAT_MIN_PCT) return false;
+  ratio = b.last.fsr1 / total;
+  return true;
+}
+
+// ตอน calibrate จบ (นั่งตรงอยู่): จำสัดส่วนน้ำหนักซ้าย/ขวาไว้เป็นท่าอ้างอิง เพราะแผ่น FSR วางไม่สมมาตรเป๊ะ
+void captureSeatBaseline(uint32_t now) {
+  float r;
+  if (seat(now, r)) {
+    seatBase = r;
+    Serial.printf("[RULES] seat baseline FSR1 share = %.2f\n", r);
+  }
+}
+}  // namespace rules
+
 namespace estop {
 const uint32_t DEBOUNCE_MS  = 30;
 const uint32_t HOLD_CAL_MS  = 3000;
@@ -361,6 +435,7 @@ void update(uint32_t now) {
     calibrating = false;
     stopped     = false;
     Serial.println("[CAL] done -> resumed");
+    rules::captureSeatBaseline(now);
   }
   bool led = calibrating ? (now / 250) % 2 : stopped;
   digitalWrite(PIN_STATUS_LED, led ? HIGH : LOW);
@@ -461,24 +536,35 @@ bool handleAiMessage(const uint8_t *payload, unsigned int len, uint32_t now) {
 bool aiFresh(uint32_t now) { return ai.seen && now - ai.rx_ms < AI_TIMEOUT_MS; }
 
 // ---------------- ตัดสินใจยกธง ----------------
-// รวมผลจาก 3 แหล่ง: IMU ที่คอ (slouch), ultrasonic (tooClose), AI จากกล้อง (aiBad) -> ข้อใดข้อหนึ่งนาน 5 s = ยกธง
+// รวมผลจากทุกแหล่ง (rules::Src) แต่นับเฉพาะแหล่งที่เปิดใน rules::use -> ข้อใดข้อหนึ่งนาน 5 s = ยกธง
 struct Alert {
-  bool     present, tooClose, slouch, aiBad, bad, flagUp;
+  bool     present, seated, tooClose, slouch, aiBad, seatLean, chairTilt, dark, bad, flagUp;
+  uint8_t  why;  // แหล่งที่ตอนนี้บอกว่าไม่ดี (ทุกแหล่ง ไม่สนว่าเปิดหรือปิด) -> dashboard
   uint32_t badSinceMs;
 };
 static Alert alert = {};
 
 void updateAlert(uint32_t now) {
+  using namespace rules;
   float dist = distanceMedianCm();
-  const NodeState &a = nodes[NODE_A];
-  bool aOnline = a.seen && now - a.last_rx_ms < NODE_TIMEOUT_MS;
+  const NodeState &a = nodes[NODE_A], &b = nodes[NODE_B];
+  bool aOnline = nodeFresh(a, now), bOnline = nodeFresh(b, now);
   bool aiOk = aiFresh(now);
-  alert.present  = motionRecent(now) || (dist > 0 && dist < PRESENT_CM) || (aiOk && ai.present);
-  alert.tooClose = dist > 0 && dist < TOO_CLOSE_CM;
-  alert.slouch   = aOnline && (a.last.flags & FLAG_IMU_OK) && fabsf(a.last.pitch_deg) > SLOUCH_PITCH_DEG;
-  alert.aiBad    = aiOk && ai.present && ai.bad;
+  float share = 0.5f;
+  alert.seated    = seat(now, share);
+  alert.present   = motionRecent(now) || (dist > 0 && dist < PRESENT_CM) || (aiOk && ai.present) || alert.seated;
+  alert.tooClose  = dist > 0 && dist < TOO_CLOSE_CM;
+  alert.slouch    = aOnline && (a.last.flags & FLAG_IMU_OK) && fabsf(a.last.pitch_deg) > SLOUCH_PITCH_DEG;
+  alert.aiBad     = aiOk && ai.present && ai.bad;
+  alert.seatLean  = alert.seated && fabsf(share - seatBase) > SEAT_LEAN_DELTA;
+  alert.chairTilt = bOnline && (b.last.flags & FLAG_IMU_OK) &&
+                    (fabsf(b.last.pitch_deg) > CHAIR_TILT_DEG || fabsf(b.last.roll_deg) > CHAIR_TILT_DEG);
+  alert.dark      = aOnline && (a.last.flags & FLAG_LIGHT_OK) && (a.last.flags & FLAG_LIGHT_LUX) &&
+                    a.last.light_pct < DARK_LUX;
+  alert.why = (alert.slouch ? NECK : 0) | (alert.tooClose ? DIST : 0) | (alert.aiBad ? AI : 0) |
+              (alert.seatLean ? SEAT : 0) | (alert.chairTilt ? CHAIR : 0) | (alert.dark ? DARK : 0);
   // หยุดอยู่ = ไม่นับว่าไม่ดี ธงจึงลงค้าง และกลับมาทำงานแล้วต้องไม่ดีครบ ALERT_AFTER_MS ใหม่ก่อนยก
-  bool bad = !estop::stopped && alert.present && (alert.tooClose || alert.slouch || alert.aiBad);
+  bool bad = !estop::stopped && alert.present && (alert.why & use);
   if (bad && !alert.bad) alert.badSinceMs = now;
   alert.bad    = bad;
   alert.flagUp = bad && now - alert.badSinceMs >= ALERT_AFTER_MS;
@@ -497,7 +583,7 @@ const uint32_t NODE_ONLINE_MS   = 2000;
 const int      QUEUE_LEN = 8, MAX_TRIES = 3;
 
 struct Msg {
-  char text[240];
+  char text[400];  // ข้อความไทย UTF-8 3 byte/ตัว
 };
 QueueHandle_t     queue = nullptr;
 volatile uint32_t sent = 0, failed = 0, dropped = 0;
@@ -553,6 +639,7 @@ bool settle(Watch &w, bool v, uint32_t now, uint32_t stableMs) {
 
 Watch    stopW = {}, nodeW[MAX_NODES + 1] = {};
 bool     lastFlag = false, lastCal = false, flagMsgSent = false;
+uint8_t  lastUse  = 0xFF;  // 0xFF = ยังไม่เคยเห็น (ไม่แจ้งตอนบูต)
 uint32_t lastFlagMsgMs = 0;
 
 static const char *nodeName(int id) {
@@ -574,11 +661,16 @@ void check(uint32_t now) {
   if (!queue) return;
 
   if (alert.flagUp && !lastFlag && (!flagMsgSent || now - lastFlagMsgMs >= FLAG_COOLDOWN_MS)) {
-    char   why[128] = "";
-    size_t n = 0;
-    if (alert.slouch)   append(why, sizeof(why), n, " ก้ม/เงย %.0f° (เกิน %.0f°)", nodes[NODE_A].last.pitch_deg, SLOUCH_PITCH_DEG);
-    if (alert.tooClose) append(why, sizeof(why), n, " ใกล้จอ %.0f cm", distanceMedianCm());
-    if (alert.aiBad)    append(why, sizeof(why), n, " AI จากกล้องบอกว่าท่าไม่ดี (p=%.2f)", ai.p);
+    char    why[256] = "";  // ภาษาไทย 3 byte/ตัว: เผื่อพอทุกสาเหตุพร้อมกัน ไม่ตัดกลางตัวอักษร
+    size_t  n = 0;
+    uint8_t w = alert.why & rules::use;  // บอกเฉพาะสาเหตุที่เปิดใช้อยู่
+    const NodeState &b = nodes[NODE_B];
+    if (w & rules::NECK)  append(why, sizeof(why), n, " ก้ม/เงย %.0f° (เกิน %.0f°)", nodes[NODE_A].last.pitch_deg, SLOUCH_PITCH_DEG);
+    if (w & rules::DIST)  append(why, sizeof(why), n, " ใกล้จอ %.0f cm", distanceMedianCm());
+    if (w & rules::AI)    append(why, sizeof(why), n, " AI จากกล้องบอกว่าท่าไม่ดี (p=%.2f)", ai.p);
+    if (w & rules::SEAT)  append(why, sizeof(why), n, " นั่งเอียง (เบาะ %.0f%% / %.0f%%)", b.last.fsr1, b.last.fsr2);
+    if (w & rules::CHAIR) append(why, sizeof(why), n, " เก้าอี้เอน %.0f°", fabsf(b.last.pitch_deg) > fabsf(b.last.roll_deg) ? b.last.pitch_deg : b.last.roll_deg);
+    if (w & rules::DARK)  append(why, sizeof(why), n, " ที่มืด %.0f lx", nodes[NODE_A].last.light_pct);
     post("⚠️ นั่งผิดท่านานเกิน %lu วินาที ธงเตือนขึ้นแล้ว —%s", (unsigned long)(ALERT_AFTER_MS / 1000), why);
     flagMsgSent   = true;
     lastFlagMsgMs = now;
@@ -587,6 +679,17 @@ void check(uint32_t now) {
 
   if (estop::calibrating && !lastCal) post("🎯 สั่ง calibrate ทุก node จากปุ่มที่ gateway (นั่งตรงนิ่ง ๆ 2 วินาที)");
   lastCal = estop::calibrating;
+
+  if (rules::use != lastUse) {
+    if (lastUse != 0xFF) {  // เปลี่ยนจาก dashboard (ไม่แจ้งค่าที่โหลดตอนบูต)
+      char   list[200] = "";
+      size_t n = 0;
+      for (uint8_t bit = 1; bit & rules::ALL; bit <<= 1)
+        if (rules::use & bit) append(list, sizeof(list), n, "%s%s", n ? ", " : "", rules::name(bit));
+      post("⚙️ เปลี่ยนข้อมูลที่ใช้ตัดสินท่านั่งเป็น: %s", n ? list : "ไม่ใช้อะไรเลย (ธงจะไม่ขึ้น)");
+    }
+    lastUse = rules::use;
+  }
 
   if (settle(stopW, estop::stopped, now, STOP_STABLE_MS))
     post(estop::stopped ? "⏸️ ระบบหยุดด้วยปุ่มที่ gateway — ธงจะไม่ขึ้นจนกว่าจะกดอีกครั้ง" : "▶️ ระบบกลับมาทำงานแล้ว");
@@ -785,6 +888,68 @@ struct JsonBuf {
   }
 };
 
+// ---------------- ลิงก์ตรงกับ laptop (UDP ใน hotspot เดียวกัน) ----------------
+// ส่ง: JSON ชุดเดียวกับ shadow ทุก 1 s แบบ broadcast ไปทั้งวง และแบบ unicast ถึง laptop ที่เคยคุยด้วย
+//      (hotspot มือถือหลายรุ่นบล็อก broadcast เช่น Samsung -> laptop ส่ง {"hello":1} ไล่หาทุก IP ในวงแทน)
+// รับ: ผล AI จาก laptop รูปแบบเดียวกับ @msg/ai -> handleAiMessage เดิม (closed loop M4 ไม่ต้องผ่าน cloud)
+//      ข้อความใดก็ตามจาก laptop = จำ IP ไว้ส่งข้อมูลกลับ
+// ข้อจำกัด: ใครอยู่ใน hotspot เดียวกันก็ส่งผล AI เข้ามาได้ (ทำได้แค่ยก/ลดธง) ใช้กับ hotspot ของตัวเอง
+namespace local {
+const uint32_t PEER_TIMEOUT_MS = 15000;  // laptop เงียบเกินนี้ = เลิกส่ง unicast
+WiFiUDP   udp;
+bool      started = false;
+uint32_t  sent = 0, rxOk = 0, rxBad = 0, hellos = 0, cfgMsgs = 0;
+IPAddress peer;
+uint32_t  peerMs = 0;
+bool      hasPeer = false;
+
+void begin() {
+  started = udp.begin(LOCAL_RX_PORT);
+  Serial.printf("[LAN] UDP %s: broadcast data -> port %u, AI results <- port %u\n", started ? "ready" : "FAILED",
+                LOCAL_TX_PORT, LOCAL_RX_PORT);
+}
+
+// json = {"data":{...}} -> ส่ง {"app":"parallaxsense","netpie":0/1,"data":{...}}
+void broadcast(const char *json, bool netpieUp) {
+  if (!started || WiFi.status() != WL_CONNECTED || json[0] != '{') return;
+  char pkt[sizeof(JsonBuf::s) + 48];
+  int n = snprintf(pkt, sizeof(pkt), "{\"app\":\"parallaxsense\",\"netpie\":%d,%s", netpieUp ? 1 : 0, json + 1);
+  if (n <= 0 || n >= (int)sizeof(pkt)) return;
+  if (udp.beginPacket(WiFi.broadcastIP(), LOCAL_TX_PORT) && udp.write((const uint8_t *)pkt, n) == (size_t)n &&
+      udp.endPacket())
+    sent++;
+  if (hasPeer && millis() - peerMs < PEER_TIMEOUT_MS && udp.beginPacket(peer, LOCAL_TX_PORT)) {
+    udp.write((const uint8_t *)pkt, n);
+    udp.endPacket();
+  }
+}
+
+void poll(uint32_t now) {
+  if (!started) return;
+  for (int i = 0; i < 4; i++) {  // อ่านค้างไม่เกิน 4 ข้อความต่อรอบ loop
+    int len = udp.parsePacket();
+    if (len <= 0) return;
+    IPAddress from = udp.remoteIP();
+    if (!hasPeer || !(from == peer)) Serial.printf("[LAN] laptop at %s\n", from.toString().c_str());
+    peer    = from;
+    peerMs  = now;
+    hasPeer = true;
+    char buf[128];
+    int  n = udp.read(buf, sizeof(buf) - 1);
+    bool whole = n > 0 && n == len;
+    if (whole) buf[n] = 0;
+    float use;
+    if (whole && strstr(buf, "\"hello\"")) hellos++;  // laptop ไล่หา gateway
+    else if (whole && strstr(buf, "\"use\"") && jsonNum(buf, "use", use) && use >= 0 && use <= rules::ALL) {
+      rules::setUse((uint8_t)use);  // selector จาก dashboard
+      cfgMsgs++;
+    }
+    else if (whole && handleAiMessage((const uint8_t *)buf, (unsigned int)n, now)) rxOk++;
+    else rxBad++;
+  }
+}
+}  // namespace local
+
 void publishShadow() {
   JsonBuf j;
   j.raw("{\"data\":{");
@@ -796,10 +961,13 @@ void publishShadow() {
   j.num("gw_flag", alert.flagUp ? 1 : 0, 0);
   j.num("gw_stop", estop::stopped ? 1 : 0, 0);
   j.num("gw_cal", estop::calibrating ? 1 : 0, 0);
+  j.num("gw_use", rules::use, 0);  // bitmask แหล่งที่ใช้ตัดสิน (rules::Src)
+  j.num("gw_why", alert.why, 0);   // bitmask แหล่งที่ตอนนี้บอกว่าไม่ดี
   if (ai.seen) {
     bool aiOk = aiFresh(millis());
     j.num("ai_online", aiOk ? 1 : 0, 0);
     if (aiOk) j.num("ai_bad", ai.bad ? 1 : 0, 0);
+    if (aiOk) j.num("ai_p", ai.p, 2);
   }
 
   uint32_t now = millis();
@@ -837,6 +1005,7 @@ void publishShadow() {
                 estop::calibrating ? " [CALIBRATING]" : (estop::stopped ? " [STOPPED]" : ""));
   ultraOk = ultraFail = 0;
 
+  local::broadcast(j.s, mqtt.connected());  // dashboard บน laptop ได้ข้อมูลแม้ NETPIE หลุด
   if (!mqtt.connected()) {
     Serial.printf("[GW] dist=%.1fcm | MQTT offline (not published)\n", dist);
     return;
@@ -859,12 +1028,14 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(PIN_PIR), onPir, RISING);
   servo::begin();
   estop::begin();
+  rules::begin();
   Serial.printf("[STOP] button on GPIO%d: press = stop, press again = resume, hold 3 s = calibrate nodes\n",
                 PIN_STOP_BTN);
 
   rxQueue = xQueueCreate(32, sizeof(RxItem));
   notify::begin();  // ข้อความบูตเข้าคิวไว้ก่อน task จะส่งเมื่อ Wi-Fi ต่อได้
   connectWiFi();
+  local::begin();
 
   if (esp_now_init() != ESP_OK) {
     Serial.println("[NOW] init failed -> restart");
@@ -888,6 +1059,7 @@ void loop() {
 
   uint32_t now = millis();
   estop::update(now);  // ก่อน updateAlert: กดหยุดแล้วรอบนี้ต้องไม่ยกธง
+  local::poll(now);    // ผล AI จาก laptop (UDP) เข้ามาก่อนตัดสินธงรอบนี้
   if (now - lastUltraMs >= ULTRA_PERIOD_MS) {
     lastUltraMs = now;
     sampleUltrasonic();

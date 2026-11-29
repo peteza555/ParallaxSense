@@ -47,6 +47,12 @@ static const uint32_t RESCAN_AFTER_FAILS = 15;
 #ifndef FSR_FULL_SCALE_MV
 #define FSR_FULL_SCALE_MV 3100
 #endif
+#ifndef FSR_ZERO_MV
+#define FSR_ZERO_MV 160  // ADC ของ ESP32 อ่านขาที่เป็น 0V ได้ ~140-160 mV -> หักออกให้ไม่กด = 0%
+#endif
+#ifndef FSR_SMOOTH
+#define FSR_SMOOTH 0.4f  // EMA ต่อรอบส่ง (200 ms): 1 = ไม่กรอง, น้อย = นิ่งแต่ช้า (~0.5 s)
+#endif
 #ifndef FSR_INVERT
 #define FSR_INVERT 0
 #endif
@@ -149,7 +155,8 @@ float readPercent(int pin) {
 #else
   uint32_t sumMv = 0;
   for (int i = 0; i < 8; i++) sumMv += analogReadMilliVolts(pin);
-  float pct = constrain(sumMv / 8.0f / (float)FSR_FULL_SCALE_MV * 100.0f, 0.0f, 100.0f);
+  float mv  = sumMv / 8.0f;
+  float pct = constrain((mv - FSR_ZERO_MV) / (float)(FSR_FULL_SCALE_MV - FSR_ZERO_MV) * 100.0f, 0.0f, 100.0f);
   return FSR_INVERT ? 100.0f - pct : pct;
 #endif
 }
@@ -424,8 +431,10 @@ void loop() {
   uint32_t nowMs = millis();
   if (nowMs - lastSendMs >= SEND_INTERVAL_MS) {
     lastSendMs = nowMs;
-    fsr1Percent = fsr::readPercent(FSR1_PIN);
-    fsr2Percent = fsr::readPercent(FSR2_PIN);
+    // FSR เปล่า ๆ ค่ากระตุกตามน้ำหนักที่ขยับ -> EMA ให้นิ่ง (โหมด digital/touch ไม่กรอง ให้ตอบทันที)
+    const float k = (TOUCH_DIGITAL || TOUCH_CAPACITIVE) ? 1.0f : FSR_SMOOTH;
+    fsr1Percent += k * (fsr::readPercent(FSR1_PIN) - fsr1Percent);
+    fsr2Percent += k * (fsr::readPercent(FSR2_PIN) - fsr2Percent);
 
     NodePacket p = {};
     p.version = PACKET_VERSION;

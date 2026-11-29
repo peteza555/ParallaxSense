@@ -126,23 +126,42 @@ const bool  INVERT        = LIGHT_INVERT;
 const float FULL_SCALE_MV = 3100.0f;  // ADC ของ ESP32 อ่านได้สูงสุดราว 3.1 V
 
 // BH1750 ระดับ register: ส่ง opcode 1 byte, อ่านค่าดิบ 2 byte (big-endian), lux = raw / 1.2
-const uint8_t  BH_ADDR      = 0x23;  // ขา ADDR ไม่ต่อ/GND (ต่อ 3V3 จะเป็น 0x5C)
+const uint8_t  BH_ADDRS[]   = {0x23, 0x5C};  // ขา ADDR ไม่ต่อ/GND = 0x23, ต่อ 3V3 = 0x5C -> ลองทั้งคู่
 const uint8_t  BH_POWER_ON  = 0x01;
 const uint8_t  BH_CONT_HRES = 0x10;  // วัดต่อเนื่อง ละเอียด 1 lx, ได้ค่าใหม่ทุก ~120 ms
 const uint32_t BH_RETRY_MS  = 5000;  // หาไม่เจอ/หลุด -> ลองใหม่ทุก 5 วินาที (เสียบสายทีหลังได้)
+uint8_t  bhAddr = 0x23;
 bool     bhOk = false;
 uint32_t bhLastTry = 0;
 
 bool bhCmd(uint8_t op) {
-  Wire.beginTransmission(BH_ADDR);
+  Wire.beginTransmission(bhAddr);
   Wire.write(op);
   return Wire.endTransmission() == 0;
 }
 
 bool bhBegin() {
   bhLastTry = millis();
-  bhOk = bhCmd(BH_POWER_ON) && bhCmd(BH_CONT_HRES);
-  return bhOk;
+  for (uint8_t a : BH_ADDRS) {
+    bhAddr = a;
+    bhOk = bhCmd(BH_POWER_ON) && bhCmd(BH_CONT_HRES);
+    if (bhOk) return true;
+  }
+  return false;
+}
+
+// พิมพ์ทุก address ที่ตอบบนสาย I2C (ช่วยหาว่าต่อสายถูกไหม: MPU6050 = 0x68, BH1750 = 0x23 หรือ 0x5C)
+void scanI2c() {
+  Serial.print("[I2C] scan:");
+  int found = 0;
+  for (uint8_t a = 0x08; a < 0x78; a++) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) {
+      Serial.printf(" 0x%02X", a);
+      found++;
+    }
+  }
+  Serial.println(found ? "" : " nothing (check SDA D21 / SCL D22 / 3V3 / GND)");
 }
 
 void begin() {
@@ -168,8 +187,11 @@ float readPercent() {
 // อ่านค่าล่าสุด: true = ได้ค่าจริง (BH1750 -> lux, LDR -> %)
 bool read(float &out) {
   if (BH1750) {
-    if (!bhOk && (millis() - bhLastTry < BH_RETRY_MS || !bhBegin())) return false;
-    if (Wire.requestFrom((int)BH_ADDR, 2) != 2) {
+    if (!bhOk) {
+      if (millis() - bhLastTry < BH_RETRY_MS || !bhBegin()) return false;
+      Serial.printf("[I2C] BH1750 found at 0x%02X\n", bhAddr);  // เสียบ/แก้สายตอนเครื่องเปิดอยู่ก็เจอเอง
+    }
+    if (Wire.requestFrom((int)bhAddr, 2) != 2) {
       bhOk = false;
       return false;
     }
@@ -445,12 +467,14 @@ void setup() {
   delay(300);
   Serial.println("\n=== ParallaxSense Node A ===");
 
-  Wire.begin(PIN_SDA, PIN_SCL, 400000);
+  Wire.begin(PIN_SDA, PIN_SCL, 100000);  // 100 kHz: สาย jumper ยาว + 2 อุปกรณ์ บน 400 kHz อ่าน BH1750 พลาด (ได้ 0xFFFF)
+  light::scanI2c();
   imuOk = mpu::begin();
   light::begin();
   if (light::BH1750) {
-    Serial.printf("[I2C] MPU6050 %s | BH1750 %s\n", imuOk ? "OK" : "FAIL",
-                  light::bhOk ? "OK" : "not found (check SDA/SCL/3V3, will retry every 5 s)");
+    if (light::bhOk) Serial.printf("[I2C] MPU6050 %s | BH1750 OK at 0x%02X\n", imuOk ? "OK" : "FAIL", light::bhAddr);
+    else Serial.printf("[I2C] MPU6050 %s | BH1750 not found at 0x23/0x5C (check SDA/SCL/3V3, will retry every 5 s)\n",
+                       imuOk ? "OK" : "FAIL");
   } else if (light::ENABLED) {
     Serial.printf("[I2C] MPU6050 %s | light sensor on GPIO%d (%s)\n", imuOk ? "OK" : "FAIL", light::PIN,
                   light::DIGITAL_ONLY ? "digital" : "analog");

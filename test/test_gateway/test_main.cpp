@@ -61,6 +61,12 @@ BaseType_t xQueueReceive(QueueHandle_t h, void *p, int) {
 }
 esp_reset_reason_t esp_reset_reason() { return ESP_RST_POWERON; }
 
+#include <map>
+static std::map<std::string, uint8_t> fake_nvs;  // NVS ปลอม (selector จำค่าข้ามการรีบูต)
+bool Preferences::begin(const char *, bool) { return true; }
+uint8_t Preferences::getUChar(const char *k, uint8_t d) { return fake_nvs.count(k) ? fake_nvs[k] : d; }
+size_t Preferences::putUChar(const char *k, uint8_t v) { fake_nvs[k] = v; return 1; }
+
 WiFiClass WiFi;
 void WiFiClass::mode(int) {}
 String WiFiClass::macAddress() { return "AB:AB:AB:AB:AB:AB"; }
@@ -114,6 +120,33 @@ bool PubSubClient::loop() { return true; }
 bool PubSubClient::publish(const char *, const char *p) {
   published.push_back(p);
   return true;
+}
+
+// UDP ปลอม: เก็บ broadcast ที่ส่งออก และให้ test ใส่ข้อความขาเข้า (ผล AI จาก laptop)
+IPAddress WiFiClass::broadcastIP() { return IPAddress(); }
+static std::vector<std::string> udpSent;
+static std::vector<uint32_t> udpSentTo;  // ปลายทางของแต่ละ packet (0 = broadcast)
+static std::deque<std::string>  udpIn;
+static uint16_t udpTxPort = 0;
+static std::string udpPkt;
+uint8_t WiFiUDP::begin(uint16_t) { return 1; }
+int WiFiUDP::beginPacket(IPAddress ip, uint16_t port) {
+  udpTxPort = port;
+  udpPkt.clear();
+  udpSentTo.push_back(ip.v);
+  return 1;
+}
+size_t WiFiUDP::write(const uint8_t *b, size_t n) { udpPkt.append((const char *)b, n); return n; }
+int WiFiUDP::endPacket() { udpSent.push_back(udpPkt); return 1; }
+int WiFiUDP::parsePacket() { return udpIn.empty() ? 0 : (int)udpIn.front().size(); }
+static IPAddress udpFrom;  // ผู้ส่งข้อความขาเข้า (laptop)
+IPAddress WiFiUDP::remoteIP() { return udpFrom; }
+int WiFiUDP::read(char *b, size_t cap) {
+  std::string m = udpIn.front();
+  udpIn.pop_front();
+  size_t n = std::min(cap, m.size());
+  memcpy(b, m.data(), n);
+  return (int)n;
 }
 static MqttCallback mqtt_cb = nullptr;
 static std::vector<std::string> subscribed;
@@ -181,7 +214,7 @@ void test_boot_publishes_gateway_fields_only() {
     loop();
   }
   TEST_ASSERT_EQUAL_STRING(
-      "{\"data\":{\"gw_dist_cm\":50.0,\"gw_uptime_s\":1,\"gw_motion\":0,\"gw_present\":1,\"gw_flag\":0,\"gw_stop\":0,\"gw_cal\":0}}",
+      "{\"data\":{\"gw_dist_cm\":50.0,\"gw_uptime_s\":1,\"gw_motion\":0,\"gw_present\":1,\"gw_flag\":0,\"gw_stop\":0,\"gw_cal\":0,\"gw_use\":7,\"gw_why\":0}}",
       publishAt(1000).c_str());
 }
 
@@ -225,6 +258,11 @@ void test_node_restart_and_missing_imu() {
 
 void test_publishes_once_per_second_with_valid_json() {
   TEST_ASSERT_EQUAL_UINT32(5, published.size());  // 1000, 2000, 6000, 7000, 8000 ms
+  // dashboard บน laptop ได้ข้อมูลชุดเดียวกันทาง UDP broadcast ทุกครั้งที่ publish
+  TEST_ASSERT_EQUAL_UINT32(published.size(), udpSent.size());
+  TEST_ASSERT_EQUAL_UINT16(LOCAL_TX_PORT, udpTxPort);
+  for (size_t i = 0; i < published.size(); i++)
+    TEST_ASSERT_EQUAL_STRING(("{\"app\":\"parallaxsense\",\"netpie\":1," + published[i].substr(1)).c_str(), udpSent[i].c_str());
   for (const auto &s : published) {
     int depth = 0;
     for (char c : s) depth += (c == '{') - (c == '}');
@@ -507,6 +545,123 @@ void test_notify_calibrate_message() {
   TEST_ASSERT_FALSE(estop::stopped);
 }
 
+// ---------------- ผล AI ทาง UDP จาก laptop (ไม่ผ่าน NETPIE) ----------------
+void test_ai_over_udp_raises_flag_without_netpie() {
+  uint32_t ok0 = local::rxOk, bad0 = local::rxBad;
+  drainNotify();
+  notify::flagMsgSent = false;
+  uint32_t t0 = fake_ms + 100;
+  for (int i = 0; i <= 60; i++) {  // laptop ส่งทุก 1 s ว่าท่าไม่ดี
+    fake_ms = t0 + i * 100;
+    if (i % 10 == 0) udpIn.push_back("{\"bad\":1,\"p\":0.88,\"present\":1}");
+    loop();
+  }
+  TEST_ASSERT_TRUE(alert.aiBad);
+  TEST_ASSERT_TRUE(alert.flagUp);
+  TEST_ASSERT_EQUAL_UINT32(ok0 + 7, local::rxOk);
+  auto msgs = drainNotify();
+  TEST_ASSERT_EQUAL_INT(1, countHas(msgs, "ธงเตือนขึ้นแล้ว — AI จากกล้องบอกว่าท่าไม่ดี (p=0.88)"));
+  TEST_ASSERT_TRUE_MESSAGE(has(published.back(), "\"ai_bad\":1,\"ai_p\":0.88"), published.back().c_str());
+  udpIn.push_back("hello");  // ข้อความแปลก ๆ ในวง Wi-Fi ไม่ทำให้พัง
+  fake_ms += 100; loop();
+  TEST_ASSERT_EQUAL_UINT32(bad0 + 1, local::rxBad);
+  udpIn.push_back("{\"bad\":0,\"p\":0.1,\"present\":1}");  // นั่งดีแล้ว -> ธงลงทันที
+  fake_ms += 100; loop();
+  TEST_ASSERT_FALSE(alert.aiBad);
+  TEST_ASSERT_FALSE(alert.flagUp);
+}
+
+void test_laptop_hello_gets_unicast_when_broadcast_blocked() {
+  udpFrom.v = 0x0A39620F;  // laptop 10.57.98.15 ส่ง hello ไล่หา gateway
+  uint32_t h0 = local::hellos;
+  udpIn.push_back("{\"hello\":1}");
+  fake_ms += 100; loop();
+  TEST_ASSERT_EQUAL_UINT32(h0 + 1, local::hellos);
+  udpSentTo.clear();
+  publishAt(fake_ms + 1000);
+  TEST_ASSERT_EQUAL_UINT32(2, udpSentTo.size());  // broadcast + unicast ถึง laptop
+  TEST_ASSERT_EQUAL_UINT32(0x0A39620F, udpSentTo[1]);
+  for (int i = 0; i < 16; i++) publishAt(fake_ms + 1000);  // laptop เงียบเกิน 15 s -> เลิก unicast
+  udpSentTo.clear();
+  publishAt(fake_ms + 1000);
+  TEST_ASSERT_EQUAL_UINT32(1, udpSentTo.size());  // เหลือแค่ broadcast
+}
+
+// ---------------- selector: เลือกข้อมูลที่ใช้ตัดสินท่านั่ง ----------------
+static uint32_t seqB = 500, seqA2 = 5000;
+// เดินเวลาทีละ 100 ms ส่งทั้ง Node A (คอตรง + ค่าแสง lux) และ Node B (เก้าอี้ + FSR) ทุก 200 ms
+static void runAB(uint32_t from, uint32_t to, float chairDeg, float f1, float f2, float lux) {
+  for (uint32_t t = from; t <= to; t += 100) {
+    fake_ms = t;
+    if (t % 200 == 0) {
+      NodePacket a = {};
+      a.version = PACKET_VERSION; a.node_id = NODE_A; a.seq = seqA2++;
+      a.flags = FLAG_IMU_OK | FLAG_LIGHT_OK | FLAG_LIGHT_LUX; a.pitch_deg = 2.0f; a.light_pct = lux;
+      NodePacket b = {};
+      b.version = PACKET_VERSION; b.node_id = NODE_B; b.seq = seqB++;
+      b.flags = FLAG_IMU_OK | FLAG_FSR_OK; b.pitch_deg = chairDeg; b.fsr1 = f1; b.fsr2 = f2;
+      uint8_t macA[6] = {1, 2, 3, 4, 5, 6}, macB[6] = {1, 2, 3, 4, 5, 7};
+      wifi_pkt_rx_ctrl_t rc = {};
+      esp_now_recv_info_t ia = {macA, nullptr, &rc}, ib = {macB, nullptr, &rc};
+      onRecv(&ia, (const uint8_t *)&a, sizeof(a));
+      onRecv(&ib, (const uint8_t *)&b, sizeof(b));
+    }
+    loop();
+  }
+}
+
+void test_selector_default_ignores_seat_chair_dark() {
+  TEST_ASSERT_EQUAL_UINT8(rules::NECK | rules::DIST | rules::AI, rules::use);
+  uint32_t t0 = fake_ms + 100;
+  runAB(t0, t0 + 6000, 30.0f, 40.0f, 5.0f, 10.0f);  // เก้าอี้เอน 30°, นั่งเอียง, มืด 10 lx
+  TEST_ASSERT_TRUE(alert.seated);
+  TEST_ASSERT_EQUAL_UINT8(rules::SEAT | rules::CHAIR | rules::DARK, alert.why);
+  TEST_ASSERT_FALSE(alert.flagUp);  // ไม่ได้เลือกใช้ -> ไม่ยกธง แต่ dashboard ยังเห็น
+  TEST_ASSERT_TRUE_MESSAGE(has(published.back(), "\"gw_use\":7,\"gw_why\":56"), published.back().c_str());
+  TEST_ASSERT_TRUE_MESSAGE(has(published.back(), "\"b_fsr1\":40.0"), published.back().c_str());
+}
+
+void test_selector_over_udp_enables_chair_and_persists() {
+  drainNotify();
+  notify::flagMsgSent = false;
+  udpIn.push_back("{\"use\":200}");  // เกินช่วง -> ไม่รับ
+  udpIn.push_back("{\"use\":16}");   // เลือกเฉพาะเก้าอี้เอน/โยก
+  uint32_t t0 = fake_ms + 100;
+  runAB(t0, t0 + 6000, 30.0f, 20.0f, 20.0f, 300.0f);
+  TEST_ASSERT_EQUAL_UINT8(rules::CHAIR, rules::use);
+  TEST_ASSERT_EQUAL_UINT8(rules::CHAIR, fake_nvs["use"]);
+  TEST_ASSERT_TRUE(alert.flagUp);
+  auto msgs = drainNotify();
+  TEST_ASSERT_EQUAL_INT(1, countHas(msgs, "เปลี่ยนข้อมูลที่ใช้ตัดสินท่านั่งเป็น: เก้าอี้เอน/โยก"));
+  TEST_ASSERT_EQUAL_INT(1, countHas(msgs, "ธงเตือนขึ้นแล้ว — เก้าอี้เอน 30°"));
+  runAB(t0 + 6100, t0 + 6500, 2.0f, 20.0f, 20.0f, 300.0f);  // เก้าอี้ตรงแล้ว -> ธงลง
+  TEST_ASSERT_FALSE(alert.flagUp);
+  rules::use = 0;
+  rules::begin();  // จำลองรีบูต: โหลดจาก NVS
+  TEST_ASSERT_EQUAL_UINT8(rules::CHAIR, rules::use);
+}
+
+void test_seat_lean_uses_calibrated_baseline() {
+  rules::setUse(rules::SEAT);
+  rules::seatBase = 0.5f;
+  uint32_t t0 = fake_ms + 100;
+  runAB(t0, t0 + 6000, 0.0f, 45.0f, 5.0f, 300.0f);  // ฝั่ง FSR1 รับน้ำหนัก 90% -> เอียงเทียบค่าสมดุล
+  TEST_ASSERT_TRUE(alert.seatLean);
+  TEST_ASSERT_TRUE(alert.flagUp);
+  fake_btn = LOW;  // กดค้าง calibrate ตอนนั่งท่านี้ (แผ่น FSR วางไม่สมมาตร) -> ท่านี้คือท่าตรง
+  runAB(t0 + 6100, t0 + 9200, 0.0f, 45.0f, 5.0f, 300.0f);
+  fake_btn = HIGH;
+  runAB(t0 + 9300, t0 + 14500, 0.0f, 45.0f, 5.0f, 300.0f);
+  TEST_ASSERT_FALSE(estop::stopped);
+  TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.9f, rules::seatBase);
+  TEST_ASSERT_FALSE(alert.seatLean);
+  TEST_ASSERT_FALSE(alert.flagUp);
+  runAB(t0 + 14600, t0 + 20000, 0.0f, 5.0f, 45.0f, 300.0f);  // เอียงไปอีกฝั่ง -> ไม่ดี
+  TEST_ASSERT_TRUE(alert.seatLean);
+  TEST_ASSERT_TRUE(alert.flagUp);
+  rules::setUse(rules::DEFAULT_USE);
+}
+
 int main(int, char **) {
   UNITY_BEGIN();
   RUN_TEST(test_boot_publishes_gateway_fields_only);
@@ -525,6 +680,8 @@ int main(int, char **) {
   RUN_TEST(test_subscribes_to_ai_topic_on_connect);
   RUN_TEST(test_ai_bad_raises_flag_then_ignored_when_stale);
   RUN_TEST(test_ai_ignores_malformed_and_other_topics);
+  RUN_TEST(test_ai_over_udp_raises_flag_without_netpie);
+  RUN_TEST(test_laptop_hello_gets_unicast_when_broadcast_blocked);
   RUN_TEST(test_stop_button_lowers_flag_and_blocks_alert);
   RUN_TEST(test_short_press_resumes_and_needs_5s_again);
   RUN_TEST(test_hold_3s_calibrates_all_nodes_then_resumes);
@@ -534,5 +691,8 @@ int main(int, char **) {
   RUN_TEST(test_notify_node_offline_after_15s_then_back);
   RUN_TEST(test_notify_stop_only_after_state_settles);
   RUN_TEST(test_notify_calibrate_message);
+  RUN_TEST(test_selector_default_ignores_seat_chair_dark);
+  RUN_TEST(test_selector_over_udp_enables_chair_and_persists);
+  RUN_TEST(test_seat_lean_uses_calibrated_baseline);
   return UNITY_END();
 }
