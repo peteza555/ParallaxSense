@@ -1229,7 +1229,11 @@ void publishShadow() {
   JsonBuf j;
   j.raw("{\"data\":");
   writeData(j, snap);
-  if (backlog::count) j.num("gw_backlog", backlog::count, 0);  // มีข้อมูลค้างรอส่งย้อนหลัง
+  // จำนวนข้อมูลค้างรอส่งย้อนหลัง: ส่งเฉพาะตอนมี + ส่ง 0 อีกครั้งเดียวหลังส่งหมด
+  // (shadow ของ NETPIE เก็บ field ล่าสุดไว้ตลอด ถ้าเลิกส่งเฉย ๆ dashboard จะค้างที่ตัวเลขเก่า)
+  static bool backlogShown = false;
+  if (backlog::count || backlogShown) j.num("gw_backlog", backlog::count, 0);
+  backlogShown = backlog::count > 0;
   j.raw("}}");
   float dist = snap.dist;
 

@@ -116,9 +116,13 @@ node รับเฉพาะจาก `GATEWAY_MAC` และทำครั้
 1. https://portal.netpie.io → สร้าง Project → Device Group → Device ชื่อ `parallaxsense-gw`
 2. copy **Client ID / Token / Secret** ไปใส่ `include/secrets.h`
 3. แท็บ **Schema** → วางเนื้อหา `netpie/device_schema.json` แล้ว Save
-4. **Freeboard** → เพิ่ม datasource เป็น device นี้ → เพิ่ม widget:
-   Gauge `a_pitch`, Gauge `gw_dist_cm`, Text `a_lux`, Text `a_pdr`, Indicator `a_online`,
-   Indicator `gw_present` (มีคน), Indicator `gw_flag` (ธงเตือน), Indicator `gw_stop` (กดหยุดอยู่), Indicator `gw_cal` (กำลัง calibrate)
+4. **Dashboard (Freeboard)** — import ไฟล์สำเร็จรูป `netpie/dashboard.json` (28 widget: สถานะระบบ, Node A/B, AI, กราฟย้อนหลังจาก Feed)
+   1. Console → **Dashboard** → **Create** → ตั้งชื่อ → SAVE → กดเข้า dashboard
+   2. **Setting** → **Add device** → Device = `parallaxsense-gw`, **Alias = `parallaxsense-gw`** (ค่าตั้งต้น ไม่ต้องแก้),
+      Privileges = **Read Shadow** + **Read Feed** → SAVE
+   3. เมนู **⋮** → **Import** → เลือก `netpie/dashboard.json` → กด **Save** (ไม่มี autosave)
+   4. กราฟตั้งไว้ย้อนหลัง 1 วัน ปรับช่วงได้ที่ปุ่มตั้งค่าของแต่ละกราฟ
+   แก้ดีไซน์ที่ `tools/netpie_dashboard.py` แล้วรัน `ai/.venv/Scripts/python tools/netpie_dashboard.py` สร้างไฟล์ใหม่
 
 ## แจ้งเตือน Discord (M6)
 

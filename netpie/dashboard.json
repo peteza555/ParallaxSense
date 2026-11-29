@@ -1,0 +1,507 @@
+{
+  "version": 1,
+  "allow_edit": true,
+  "plugins": [],
+  "panes": [
+    {
+      "id": "ps0011",
+      "title": "ระบบ (Gateway)",
+      "width": 1,
+      "row": {
+        "5": 1
+      },
+      "col": {
+        "5": 1
+      },
+      "col_width": 1,
+      "widgets": [
+        {
+          "id": "ps0001",
+          "type": "indicator",
+          "settings": {
+            "title": "Gateway ต่อ NETPIE",
+            "oncolor": "#4CAF50",
+            "var_oncolor": null,
+            "offcolor": "#222222",
+            "var_offcolor": null,
+            "value": "#[\"parallaxsense-gw\"][\"status\"]",
+            "blinking": "false",
+            "blinkfrequency": "1",
+            "on_text": "\"online\"",
+            "off_text": "\"offline\"",
+            "id": "ps0001"
+          }
+        },
+        {
+          "id": "ps0002",
+          "type": "indicator",
+          "settings": {
+            "title": "ธงเตือน",
+            "oncolor": "#F44336",
+            "var_oncolor": null,
+            "offcolor": "#222222",
+            "var_offcolor": null,
+            "value": "(((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"gw_flag\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"gw_flag\"]) == 1)",
+            "blinking": "true",
+            "blinkfrequency": "1",
+            "on_text": "\"ธงขึ้น — นั่งท่าไม่ดี\"",
+            "off_text": "\"ปกติ\"",
+            "id": "ps0002"
+          }
+        },
+        {
+          "id": "ps0003",
+          "type": "text_widget",
+          "settings": {
+            "title": "สาเหตุตอนนี้",
+            "size": "small",
+            "value": "(function(w){var n=[[1,\"ก้ม/เงยคอ\"],[2,\"ใกล้จอ\"],[4,\"AI กล้อง\"],[8,\"นั่งเอียง\"],[16,\"เก้าอี้เอน\"],[32,\"ที่มืด\"]].filter(function(s){return w & s[0];}).map(function(s){return s[1];});return n.length ? n.join(\", \") : \"ท่าปกติ\";})(((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"gw_why\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"gw_why\"]))",
+            "sparkline": false,
+            "animate": true,
+            "units": ""
+          }
+        },
+        {
+          "id": "ps0004",
+          "type": "indicator",
+          "settings": {
+            "title": "มีคนนั่ง",
+            "oncolor": "#4CAF50",
+            "var_oncolor": null,
+            "offcolor": "#222222",
+            "var_offcolor": null,
+            "value": "(((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"gw_present\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"gw_present\"]) == 1)",
+            "blinking": "false",
+            "blinkfrequency": "1",
+            "on_text": "\"มีคน\"",
+            "off_text": "\"ไม่มีคน\"",
+            "id": "ps0004"
+          }
+        },
+        {
+          "id": "ps0005",
+          "type": "indicator",
+          "settings": {
+            "title": "หยุดด้วยปุ่ม",
+            "oncolor": "#FFC773",
+            "var_oncolor": null,
+            "offcolor": "#222222",
+            "var_offcolor": null,
+            "value": "(((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"gw_stop\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"gw_stop\"]) == 1)",
+            "blinking": "false",
+            "blinkfrequency": "1",
+            "on_text": "\"หยุดอยู่\"",
+            "off_text": "\"ทำงาน\"",
+            "id": "ps0005"
+          }
+        },
+        {
+          "id": "ps0006",
+          "type": "indicator",
+          "settings": {
+            "title": "กำลัง calibrate",
+            "oncolor": "#FFC773",
+            "var_oncolor": null,
+            "offcolor": "#222222",
+            "var_offcolor": null,
+            "value": "(((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"gw_cal\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"gw_cal\"]) == 1)",
+            "blinking": "true",
+            "blinkfrequency": "1",
+            "on_text": "\"นั่งตรงนิ่ง ๆ\"",
+            "off_text": "\"–\"",
+            "id": "ps0006"
+          }
+        },
+        {
+          "id": "ps0007",
+          "type": "gauge",
+          "settings": {
+            "title": "ระยะห่างจากจอ",
+            "value": "((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"gw_dist_cm\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"gw_dist_cm\"])",
+            "units": "cm",
+            "min_value": 0,
+            "max_value": 200,
+            "decimal": 0,
+            "human_friendly": false,
+            "rangeonpercent": false,
+            "id": "ps0007"
+          }
+        },
+        {
+          "id": "ps0008",
+          "type": "text_widget",
+          "settings": {
+            "title": "ใช้ตัดสินท่านั่ง",
+            "size": "small",
+            "value": "(function(w){var n=[[1,\"ก้ม/เงยคอ\"],[2,\"ใกล้จอ\"],[4,\"AI กล้อง\"],[8,\"นั่งเอียง\"],[16,\"เก้าอี้เอน\"],[32,\"ที่มืด\"]].filter(function(s){return w & s[0];}).map(function(s){return s[1];});return n.length ? n.join(\", \") : \"ไม่ได้เลือก\";})(((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"gw_use\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"gw_use\"]))",
+            "sparkline": false,
+            "animate": true,
+            "units": ""
+          }
+        },
+        {
+          "id": "ps0009",
+          "type": "text_widget",
+          "settings": {
+            "title": "รอส่งย้อนหลัง (E4)",
+            "size": "small",
+            "value": "((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"gw_backlog\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"gw_backlog\"])",
+            "sparkline": false,
+            "animate": true,
+            "units": "ชุด"
+          }
+        },
+        {
+          "id": "ps0010",
+          "type": "text_widget",
+          "settings": {
+            "title": "Gateway เปิดมาแล้ว",
+            "size": "small",
+            "value": "Math.floor(((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"gw_uptime_s\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"gw_uptime_s\"]) / 60)",
+            "sparkline": false,
+            "animate": true,
+            "units": "นาที"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ps0017",
+      "title": "Node A — คอ",
+      "width": 1,
+      "row": {
+        "5": 1
+      },
+      "col": {
+        "5": 2
+      },
+      "col_width": 1,
+      "widgets": [
+        {
+          "id": "ps0012",
+          "type": "indicator",
+          "settings": {
+            "title": "Node A",
+            "oncolor": "#4CAF50",
+            "var_oncolor": null,
+            "offcolor": "#222222",
+            "var_offcolor": null,
+            "value": "(((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"a_online\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"a_online\"]) == 1)",
+            "blinking": "false",
+            "blinkfrequency": "1",
+            "on_text": "\"online\"",
+            "off_text": "\"offline\"",
+            "id": "ps0012"
+          }
+        },
+        {
+          "id": "ps0013",
+          "type": "gauge",
+          "settings": {
+            "title": "มุมก้ม/เงย",
+            "value": "((((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"a_online\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"a_online\"]) == 1) ? ((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"a_pitch\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"a_pitch\"]) : 0)",
+            "units": "°",
+            "min_value": -60,
+            "max_value": 60,
+            "decimal": 0,
+            "human_friendly": false,
+            "rangeonpercent": false,
+            "id": "ps0013"
+          }
+        },
+        {
+          "id": "ps0014",
+          "type": "text_widget",
+          "settings": {
+            "title": "มุมเอียงซ้าย/ขวา",
+            "size": "small",
+            "value": "((((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"a_online\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"a_online\"]) == 1) ? ((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"a_roll\"] == null) ? \"–\" : #[\"parallaxsense-gw\"][\"shadow\"][\"a_roll\"]) : \"–\")",
+            "sparkline": false,
+            "animate": true,
+            "units": "°"
+          }
+        },
+        {
+          "id": "ps0015",
+          "type": "text_widget",
+          "settings": {
+            "title": "ความสว่าง",
+            "size": "small",
+            "value": "((((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"a_online\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"a_online\"]) == 1) ? ((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"a_lux\"] == null) ? \"–\" : #[\"parallaxsense-gw\"][\"shadow\"][\"a_lux\"]) : \"–\")",
+            "sparkline": false,
+            "animate": true,
+            "units": "lx"
+          }
+        },
+        {
+          "id": "ps0016",
+          "type": "text_widget",
+          "settings": {
+            "title": "ส่งถึง gateway (PDR)",
+            "size": "small",
+            "value": "((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"a_pdr\"] == null) ? \"–\" : #[\"parallaxsense-gw\"][\"shadow\"][\"a_pdr\"])",
+            "sparkline": false,
+            "animate": true,
+            "units": "%"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ps0023",
+      "title": "Node B — เก้าอี้",
+      "width": 1,
+      "row": {
+        "5": 1
+      },
+      "col": {
+        "5": 3
+      },
+      "col_width": 1,
+      "widgets": [
+        {
+          "id": "ps0018",
+          "type": "indicator",
+          "settings": {
+            "title": "Node B",
+            "oncolor": "#4CAF50",
+            "var_oncolor": null,
+            "offcolor": "#222222",
+            "var_offcolor": null,
+            "value": "(((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"b_online\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"b_online\"]) == 1)",
+            "blinking": "false",
+            "blinkfrequency": "1",
+            "on_text": "\"online\"",
+            "off_text": "\"offline\"",
+            "id": "ps0018"
+          }
+        },
+        {
+          "id": "ps0019",
+          "type": "text_widget",
+          "settings": {
+            "title": "FSR 1",
+            "size": "small",
+            "value": "((((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"b_online\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"b_online\"]) == 1) ? ((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"b_fsr1\"] == null) ? \"–\" : #[\"parallaxsense-gw\"][\"shadow\"][\"b_fsr1\"]) : \"–\")",
+            "sparkline": false,
+            "animate": true,
+            "units": "%"
+          }
+        },
+        {
+          "id": "ps0020",
+          "type": "text_widget",
+          "settings": {
+            "title": "FSR 2",
+            "size": "small",
+            "value": "((((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"b_online\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"b_online\"]) == 1) ? ((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"b_fsr2\"] == null) ? \"–\" : #[\"parallaxsense-gw\"][\"shadow\"][\"b_fsr2\"]) : \"–\")",
+            "sparkline": false,
+            "animate": true,
+            "units": "%"
+          }
+        },
+        {
+          "id": "ps0021",
+          "type": "gauge",
+          "settings": {
+            "title": "เก้าอี้เอน",
+            "value": "((((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"b_online\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"b_online\"]) == 1) ? ((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"b_pitch\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"b_pitch\"]) : 0)",
+            "units": "°",
+            "min_value": -45,
+            "max_value": 45,
+            "decimal": 0,
+            "human_friendly": false,
+            "rangeonpercent": false,
+            "id": "ps0021"
+          }
+        },
+        {
+          "id": "ps0022",
+          "type": "text_widget",
+          "settings": {
+            "title": "ส่งถึง gateway (PDR)",
+            "size": "small",
+            "value": "((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"b_pdr\"] == null) ? \"–\" : #[\"parallaxsense-gw\"][\"shadow\"][\"b_pdr\"])",
+            "sparkline": false,
+            "animate": true,
+            "units": "%"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ps0027",
+      "title": "AI กล้อง",
+      "width": 1,
+      "row": {
+        "5": 1
+      },
+      "col": {
+        "5": 4
+      },
+      "col_width": 1,
+      "widgets": [
+        {
+          "id": "ps0024",
+          "type": "indicator",
+          "settings": {
+            "title": "AI",
+            "oncolor": "#4CAF50",
+            "var_oncolor": null,
+            "offcolor": "#222222",
+            "var_offcolor": null,
+            "value": "(((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"ai_online\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"ai_online\"]) == 1)",
+            "blinking": "false",
+            "blinkfrequency": "1",
+            "on_text": "\"ทำงาน\"",
+            "off_text": "\"ไม่ได้รับผล\"",
+            "id": "ps0024"
+          }
+        },
+        {
+          "id": "ps0025",
+          "type": "indicator",
+          "settings": {
+            "title": "AI บอกว่าท่าไม่ดี",
+            "oncolor": "#F44336",
+            "var_oncolor": null,
+            "offcolor": "#222222",
+            "var_offcolor": null,
+            "value": "((((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"ai_online\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"ai_online\"]) == 1) && ((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"ai_bad\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"ai_bad\"]) == 1)",
+            "blinking": "true",
+            "blinkfrequency": "1",
+            "on_text": "\"ท่าไม่ดี\"",
+            "off_text": "\"ปกติ\"",
+            "id": "ps0025"
+          }
+        },
+        {
+          "id": "ps0026",
+          "type": "gauge",
+          "settings": {
+            "title": "ความน่าจะเป็นท่าไม่ดี",
+            "value": "((((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"ai_online\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"ai_online\"]) == 1) ? ((#[\"parallaxsense-gw\"][\"shadow\"] == null || #[\"parallaxsense-gw\"][\"shadow\"][\"ai_p\"] == null) ? 0 : #[\"parallaxsense-gw\"][\"shadow\"][\"ai_p\"]) : 0)",
+            "units": "",
+            "min_value": 0,
+            "max_value": 1,
+            "decimal": 2,
+            "human_friendly": false,
+            "rangeonpercent": false,
+            "id": "ps0026"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ps0033",
+      "title": "กราฟย้อนหลัง (Feed)",
+      "width": 1,
+      "row": {
+        "5": 1
+      },
+      "col": {
+        "5": 5
+      },
+      "col_width": 1,
+      "widgets": [
+        {
+          "id": "ps0028",
+          "type": "Chart",
+          "settings": {
+            "title": "มุมก้ม/เงยของคอ (°)",
+            "datasource": "#[\"parallaxsense-gw\"][\"feed\"]",
+            "filter": "a_pitch",
+            "query_range": "1d",
+            "stricttimerange": false,
+            "mode": "normal",
+            "type": "line",
+            "yzero": false,
+            "marker": true,
+            "colors": "",
+            "totalyaxis": 1,
+            "height_block": 3,
+            "id": "ps0028"
+          }
+        },
+        {
+          "id": "ps0029",
+          "type": "Chart",
+          "settings": {
+            "title": "ระยะห่างจากจอ (cm)",
+            "datasource": "#[\"parallaxsense-gw\"][\"feed\"]",
+            "filter": "gw_dist_cm",
+            "query_range": "1d",
+            "stricttimerange": false,
+            "mode": "normal",
+            "type": "line",
+            "yzero": false,
+            "marker": true,
+            "colors": "",
+            "totalyaxis": 1,
+            "height_block": 3,
+            "id": "ps0029"
+          }
+        },
+        {
+          "id": "ps0030",
+          "type": "Chart",
+          "settings": {
+            "title": "ธงเตือน / มีคนนั่ง (0-1)",
+            "datasource": "#[\"parallaxsense-gw\"][\"feed\"]",
+            "filter": "gw_flag,gw_present",
+            "query_range": "1d",
+            "stricttimerange": false,
+            "mode": "normal",
+            "type": "line",
+            "yzero": false,
+            "marker": true,
+            "colors": "",
+            "totalyaxis": 1,
+            "height_block": 3,
+            "id": "ps0030"
+          }
+        },
+        {
+          "id": "ps0031",
+          "type": "Chart",
+          "settings": {
+            "title": "แรงกดเบาะ FSR (%)",
+            "datasource": "#[\"parallaxsense-gw\"][\"feed\"]",
+            "filter": "b_fsr1,b_fsr2",
+            "query_range": "1d",
+            "stricttimerange": false,
+            "mode": "normal",
+            "type": "line",
+            "yzero": false,
+            "marker": true,
+            "colors": "",
+            "totalyaxis": 1,
+            "height_block": 3,
+            "id": "ps0031"
+          }
+        },
+        {
+          "id": "ps0032",
+          "type": "Chart",
+          "settings": {
+            "title": "AI: ความน่าจะเป็นท่าไม่ดี",
+            "datasource": "#[\"parallaxsense-gw\"][\"feed\"]",
+            "filter": "ai_p",
+            "query_range": "1d",
+            "stricttimerange": false,
+            "mode": "normal",
+            "type": "line",
+            "yzero": false,
+            "marker": true,
+            "colors": "",
+            "totalyaxis": 1,
+            "height_block": 3,
+            "id": "ps0032"
+          }
+        }
+      ]
+    }
+  ],
+  "datasources": [],
+  "columns": 16
+}

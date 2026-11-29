@@ -747,8 +747,11 @@ void test_store_and_forward_backfills_after_netpie_outage() {
   TEST_ASSERT_FALSE(backlog::waiting);
   TEST_ASSERT_EQUAL_INT(0, backlog::count);
   TEST_ASSERT_EQUAL_UINT32(flushed0 + stored, backlog::flushed);
+  size_t pubAck = published.size();
   runFor(t0 + 42200, t0 + 44000, 0);
   TEST_ASSERT_EQUAL_UINT32(3, batches.size());  // หมดแล้ว ไม่ส่งอีก
+  TEST_ASSERT_TRUE(published.size() > pubAck);
+  TEST_ASSERT_TRUE_MESSAGE(has(published[pubAck], "\"gw_backlog\":0"), published[pubAck].c_str());  // ส่ง 0 ครั้งเดียว shadow ไม่ค้างค่าเก่า
   TEST_ASSERT_FALSE_MESSAGE(has(published.back(), "gw_backlog"), published.back().c_str());
   mqttIn("@private/shadow/batch/update/response", "{}");  // ACK ซ้ำ/หลงมา ไม่ทำให้ตัวนับเพี้ยน
   TEST_ASSERT_EQUAL_INT(0, backlog::count);
