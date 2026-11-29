@@ -7,6 +7,7 @@ Node A (ESP32: MPU6050 + BH1750) --ESP-NOW--> Gateway (ESP32: HC-SR04 + PIR + se
 > สรุประบบทั้งหมด + เทียบเกณฑ์: [docs/SYSTEM_SUMMARY.md](docs/SYSTEM_SUMMARY.md) · test case และผลทดสอบ: [docs/TEST_PLAN.md](docs/TEST_PLAN.md)
 
 สำหรับ workflow การส่ง contribution ดู [CONTRIBUTING.md](CONTRIBUTING.md)
+วิธีเก็บข้อมูล AI ดู [ai/data/README.md](ai/data/README.md)
 
 ## โครงสร้าง
 
