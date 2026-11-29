@@ -1,5 +1,6 @@
 // ParallaxSense — Sensor Node A (สวมที่คอ/ศีรษะ)
 // MPU6050 (I2C) + BH1750 (I2C, lux) หรือโมดูลแสง LDR 3 ขา -> ESP-NOW -> Gateway
+// แยกงานเป็น 3 FreeRTOS task (imu / comms / light) ดู namespace rtos (E1)
 //
 // ต่อสาย (MPU6050 กับ BH1750 ใช้สาย I2C ร่วมกัน ต่อขนานกันได้เลย):
 //   MPU6050 : VCC -> 3V3, GND -> GND, SDA -> GPIO21, SCL -> GPIO22, AD0 -> GND (address 0x68)
@@ -30,6 +31,46 @@ static const uint32_t STATS_INTERVAL_MS  = 2000;
 static const uint32_t RESCAN_AFTER_FAILS = 15;     // ส่งไม่ถึงติดกัน 15 ครั้ง -> หา channel ใหม่
 static const uint32_t IMU_REINIT_AFTER   = 50;     // อ่าน IMU พลาดติดกัน 50 ครั้ง -> init ใหม่
 
+// ---------------- FreeRTOS (E1) ----------------
+// 3 task บน core 1 (Wi-Fi/ESP-NOW ของระบบอยู่ core 0):
+//   imu   prio 3 : อ่าน MPU6050 ทุก 10 ms (vTaskDelayUntil) + filter + calibrate
+//                  สูงสุดเพราะ complementary filter ต้องการ dt สม่ำเสมอ 100 Hz พลาดรอบ = มุมเพี้ยน
+//   comms prio 2 : ส่ง ESP-NOW ทุก 200 ms + สแกน channel ใหม่เมื่อส่งไม่ถึง
+//                  ต่ำกว่า imu เพราะ WiFi.scanNetworks บล็อกได้ ~2 s (เดิมอยู่ loop เดียวกัน IMU จึงหยุดตอนสแกน)
+//   light prio 1 : อ่าน BH1750 ทุก 200 ms — เซนเซอร์ช้า (วัดรอบละ ~120 ms) ค่าช้าไปเล็กน้อยไม่กระทบ
+// สื่อสารกัน:
+//   attitudeBox / lightBox : queue ยาว 1 แบบ mailbox (xQueueOverwrite / xQueuePeek) = ค่าล่าสุดเสมอ ไม่ต้องรอคิว
+//   i2cMutex               : MPU6050 กับ BH1750 ใช้สาย I2C ร่วมกัน -> ห้ามสอง task คุยพร้อมกัน
+//   events                 : event group สั่ง calibrate จาก ISR ปุ่ม BOOT (CAL_BUTTON) และคำสั่ง gateway (CAL_GATEWAY)
+namespace rtos {
+const UBaseType_t PRIO_IMU = 3, PRIO_COMMS = 2, PRIO_LIGHT = 1;
+const EventBits_t CAL_BUTTON = 1 << 0, CAL_GATEWAY = 1 << 1;
+
+SemaphoreHandle_t  i2cMutex    = nullptr;
+EventGroupHandle_t events      = nullptr;
+QueueHandle_t      attitudeBox = nullptr;
+QueueHandle_t      lightBox    = nullptr;
+volatile uint32_t  imuMaxGapUs = 0;  // ช่วงห่างของรอบ IMU ที่ยาวที่สุด (วัดความสม่ำเสมอ) รีเซ็ตทุกครั้งที่พิมพ์สถิติ
+
+struct Attitude {
+  float pitch, roll, gyro;
+  bool  ok;  // อ่าน IMU ได้และ filter พร้อม (ระหว่าง calibrate = false)
+};
+struct LightReading {
+  float value;
+  bool  ok;
+};
+
+// ล็อกสาย I2C ระหว่างคุยกับอุปกรณ์หนึ่งรอบ (ปลดเองเมื่อออกจาก scope) ก่อนสร้าง task ยังไม่มี mutex = ไม่ต้องล็อก
+struct I2cLock {
+  bool ok;
+  I2cLock() : ok(!i2cMutex || xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(50)) == pdTRUE) {}
+  ~I2cLock() {
+    if (ok && i2cMutex) xSemaphoreGive(i2cMutex);
+  }
+};
+}  // namespace rtos
+
 // ---------------- MPU6050: driver ระดับ register (จุดเริ่มของ E8) ----------------
 namespace mpu {
 const uint8_t ADDR             = 0x68;
@@ -49,6 +90,8 @@ struct Sample {
 };
 
 bool writeReg(uint8_t reg, uint8_t val) {
+  rtos::I2cLock lock;
+  if (!lock.ok) return false;
   Wire.beginTransmission(ADDR);
   Wire.write(reg);
   Wire.write(val);
@@ -56,6 +99,8 @@ bool writeReg(uint8_t reg, uint8_t val) {
 }
 
 bool readRegs(uint8_t reg, uint8_t *buf, int len) {
+  rtos::I2cLock lock;
+  if (!lock.ok) return false;
   Wire.beginTransmission(ADDR);
   Wire.write(reg);
   if (Wire.endTransmission(false) != 0) return false;  // repeated start
@@ -135,6 +180,8 @@ bool     bhOk = false;
 uint32_t bhLastTry = 0;
 
 bool bhCmd(uint8_t op) {
+  rtos::I2cLock lock;
+  if (!lock.ok) return false;
   Wire.beginTransmission(bhAddr);
   Wire.write(op);
   return Wire.endTransmission() == 0;
@@ -191,12 +238,17 @@ bool read(float &out) {
       if (millis() - bhLastTry < BH_RETRY_MS || !bhBegin()) return false;
       Serial.printf("[I2C] BH1750 found at 0x%02X\n", bhAddr);  // เสียบ/แก้สายตอนเครื่องเปิดอยู่ก็เจอเอง
     }
-    if (Wire.requestFrom((int)bhAddr, 2) != 2) {
-      bhOk = false;
-      return false;
+    uint16_t raw;
+    {
+      rtos::I2cLock lock;
+      if (!lock.ok) return false;  // IMU ใช้สายอยู่นานผิดปกติ -> ข้ามรอบนี้
+      if (Wire.requestFrom((int)bhAddr, 2) != 2) {
+        bhOk = false;
+        return false;
+      }
+      raw = (uint16_t)Wire.read() << 8;
+      raw |= Wire.read();
     }
-    uint16_t raw = (uint16_t)Wire.read() << 8;
-    raw |= Wire.read();
     out = raw / 1.2f;
     return true;
   }
@@ -263,15 +315,16 @@ const int      MAX_TRIES    = 5;
 
 float bias[3] = {0, 0, 0};                      // deg/s
 float R[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};  // หมุนทิศ gravity ตอนนั่งตรง -> +Z
-volatile bool requested = false;
-volatile bool fromGateway = false;  // สั่งมาจากปุ่มที่ gateway (กดค้าง 3 s)
 volatile uint32_t lastPressMs = 0;
 
+// ISR ปุ่ม BOOT: แค่ตั้ง bit ใน event group (deferred processing) แล้ว imu task ไป calibrate เอง
 void IRAM_ATTR onButton() {
   uint32_t now = millis();
-  if (now - lastPressMs > 500) {  // debounce
+  if (now - lastPressMs > 500 && rtos::events) {  // debounce
     lastPressMs = now;
-    requested = true;
+    BaseType_t woken = pdFALSE;
+    xEventGroupSetBitsFromISR(rtos::events, rtos::CAL_BUTTON, &woken);
+    portYIELD_FROM_ISR(woken);
   }
 }
 
@@ -414,10 +467,7 @@ void onRecv(const uint8_t *mac, const uint8_t *data, int len) {
   memcpy(&c, data, sizeof(c));
   if (c.version != CMD_VERSION || c.magic != CMD_MAGIC || c.cmd_id == lastCmdId) return;  // ส่งซ้ำ = ทำครั้งเดียว
   lastCmdId = c.cmd_id;
-  if (c.cmd == CMD_CALIBRATE) {
-    calib::fromGateway = true;
-    calib::requested   = true;
-  }
+  if (c.cmd == CMD_CALIBRATE && rtos::events) xEventGroupSetBits(rtos::events, rtos::CAL_GATEWAY);  // callback อยู่ใน Wi-Fi task
 }
 
 // ESP-NOW ต้องอยู่ channel เดียวกับ Wi-Fi ที่ gateway ต่ออยู่ จึงสแกนหา channel ของ hotspot
@@ -456,20 +506,118 @@ bool setupEspNow() {
   return esp_now_add_peer(&peer) == ESP_OK;
 }
 
-// ---------------- Main ----------------
-static bool     imuOk = false;
-static float    lightVal = 0;
-static bool     lightOk = false;
-static uint32_t seq = 0, imuErrors = 0;
+// ---------------- Tasks (E1) ----------------
+// imu (prio 3): 100 Hz แบบ vTaskDelayUntil (ไม่ drift), รับคำสั่ง calibrate จาก event group, เขียนผลลง attitudeBox
+void imuTask(void *) {
+  uint32_t   errors = 0, lastUs = micros();
+  TickType_t wake   = xTaskGetTickCount();
+  for (;;) {
+    EventBits_t cal = xEventGroupClearBits(rtos::events, rtos::CAL_BUTTON | rtos::CAL_GATEWAY);  // คืนค่าก่อนเคลียร์
+    if (cal) {
+      if (cal & rtos::CAL_GATEWAY) Serial.println("[CAL] requested by gateway button");
+      rtos::Attitude busy = {0, 0, 0, false};
+      xQueueOverwrite(rtos::attitudeBox, &busy);  // ระหว่าง calibrate บอก comms ว่ามุมยังใช้ไม่ได้
+      calib::run();
+      wake   = xTaskGetTickCount();
+      lastUs = micros();
+    }
 
+    vTaskDelayUntil(&wake, pdMS_TO_TICKS(IMU_PERIOD_US / 1000));
+    uint32_t nowUs = micros();
+    uint32_t gap   = nowUs - lastUs;
+    if (gap > rtos::imuMaxGapUs) rtos::imuMaxGapUs = gap;
+    lastUs = nowUs;
+
+    mpu::Sample s;
+    bool ok = mpu::read(s);
+    if (ok) {
+      errors = 0;
+      calib::apply(s);
+      updateAttitude(s, gap / 1e6f);
+    } else if (++errors >= IMU_REINIT_AFTER) {
+      Serial.println("[MPU] read failing -> re-init");
+      errors = 0;
+      mpu::begin();
+    }
+    rtos::Attitude a = {outPitch(), outRoll(), gyroMag, ok && attitudeReady};
+    xQueueOverwrite(rtos::attitudeBox, &a);
+  }
+}
+
+// light (prio 1): อ่านเซนเซอร์แสงทุก 200 ms เขียนลง lightBox
+void lightTask(void *) {
+  TickType_t wake = xTaskGetTickCount();
+  for (;;) {
+    rtos::LightReading r = {0, false};
+    r.ok = light::read(r.value);
+    xQueueOverwrite(rtos::lightBox, &r);
+    vTaskDelayUntil(&wake, pdMS_TO_TICKS(SEND_INTERVAL_MS));
+  }
+}
+
+// comms (prio 2): ทุก 200 ms อ่านค่าล่าสุดจาก mailbox (xQueuePeek ไม่ดึงออก) -> ส่ง ESP-NOW, สแกนใหม่เมื่อส่งไม่ถึง
+void commsTask(void *) {
+  uint32_t   seq = 0, lastStatsMs = 0;
+  TickType_t wake = xTaskGetTickCount();
+  for (;;) {
+    vTaskDelayUntil(&wake, pdMS_TO_TICKS(SEND_INTERVAL_MS));
+    rtos::Attitude     a = {0, 0, 0, false};
+    rtos::LightReading l = {0, false};
+    xQueuePeek(rtos::attitudeBox, &a, 0);
+    xQueuePeek(rtos::lightBox, &l, 0);
+
+    uint32_t   nowMs = millis();
+    NodePacket p     = {};
+    p.version      = PACKET_VERSION;
+    p.node_id      = NODE_A;
+    p.flags        = (a.ok ? FLAG_IMU_OK : 0) | (l.ok ? FLAG_LIGHT_OK : 0) | (l.ok && light::BH1750 ? FLAG_LIGHT_LUX : 0);
+    p.seq          = ++seq;
+    p.uptime_ms    = nowMs;
+    p.pitch_deg    = a.pitch;
+    p.roll_deg     = a.roll;
+    p.gyro_mag_dps = a.gyro;
+    p.light_pct    = l.ok ? l.value : 0;
+    esp_err_t err = esp_now_send(gatewayMac, (const uint8_t *)&p, sizeof(p));
+    if (err != ESP_OK) Serial.printf("[NOW] esp_now_send error %d\n", (int)err);
+
+    if (consecutiveFail >= RESCAN_AFTER_FAILS) {  // สแกนบล็อก task นี้ ~2 s แต่ imu (prio สูงกว่า) ยังวิ่งต่อ
+      consecutiveFail = 0;
+      Serial.println("[NOW] gateway unreachable -> rescan channel");
+      tuneToGatewayChannel();
+      wake = xTaskGetTickCount();
+    }
+
+    if (nowMs - lastStatsMs >= STATS_INTERVAL_MS) {
+      lastStatsMs = nowMs;
+      uint32_t ok = sendOk, fail = sendFail;
+      float    pdr = (ok + fail) ? 100.0f * ok / (ok + fail) : 0;
+      char     lightStr[16];
+      if (l.ok) snprintf(lightStr, sizeof(lightStr), "%.0f%s", l.value, light::unit());
+      else snprintf(lightStr, sizeof(lightStr), "%s", light::ENABLED ? "n/a" : "off");
+      uint32_t gapUs = rtos::imuMaxGapUs;
+      rtos::imuMaxGapUs = 0;
+      Serial.printf("[A] seq=%lu pitch=%.1f roll=%.1f gyro=%.1f light=%s | ch=%ld sent ok=%lu fail=%lu (%.1f%%) | imu max gap %.1f ms\n",
+                    (unsigned long)seq, a.pitch, a.roll, a.gyro, lightStr, (long)currentChannel, (unsigned long)ok,
+                    (unsigned long)fail, pdr, gapUs / 1000.0f);
+    }
+  }
+}
+
+// ---------------- Main ----------------
 void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.println("\n=== ParallaxSense Node A ===");
 
+  // สร้าง object ของ RTOS ก่อนเริ่ม I2C/ISR (ISR และ callback ตรวจว่ามีแล้วก่อนใช้)
+  rtos::i2cMutex    = xSemaphoreCreateMutex();
+  rtos::events      = xEventGroupCreate();
+  rtos::attitudeBox = xQueueCreate(1, sizeof(rtos::Attitude));
+  rtos::lightBox    = xQueueCreate(1, sizeof(rtos::LightReading));
+
   Wire.begin(PIN_SDA, PIN_SCL, 100000);  // 100 kHz: สาย jumper ยาว + 2 อุปกรณ์ บน 400 kHz อ่าน BH1750 พลาด (ได้ 0xFFFF)
   light::scanI2c();
-  imuOk = mpu::begin();
+  bool imuOk = mpu::begin();
   light::begin();
   if (light::BH1750) {
     if (light::bhOk) Serial.printf("[I2C] MPU6050 %s | BH1750 OK at 0x%02X\n", imuOk ? "OK" : "FAIL", light::bhAddr);
@@ -494,75 +642,14 @@ void setup() {
     delay(1000);
     ESP.restart();
   }
+
+  // core 1 (APP CPU) ทั้งหมด: core 0 เป็นของ Wi-Fi/ESP-NOW stack
+  xTaskCreatePinnedToCore(imuTask, "imu", 4096, nullptr, rtos::PRIO_IMU, nullptr, 1);
+  xTaskCreatePinnedToCore(commsTask, "comms", 6144, nullptr, rtos::PRIO_COMMS, nullptr, 1);
+  xTaskCreatePinnedToCore(lightTask, "light", 3072, nullptr, rtos::PRIO_LIGHT, nullptr, 1);
+  Serial.printf("[RTOS] tasks: imu prio %u (10 ms) | comms prio %u (200 ms) | light prio %u (200 ms)\n",
+                (unsigned)rtos::PRIO_IMU, (unsigned)rtos::PRIO_COMMS, (unsigned)rtos::PRIO_LIGHT);
 }
 
-void loop() {
-  static uint32_t lastImuUs = micros(), lastSendMs = 0, lastStatsMs = 0;
-
-  if (calib::requested) {  // กดปุ่ม BOOT -> ISR ตั้ง flag ไว้ มาทำงานหนักตรงนี้
-    calib::requested = false;
-    if (calib::fromGateway) {
-      calib::fromGateway = false;
-      Serial.println("[CAL] requested by gateway button");
-    }
-    calib::run();
-    lastImuUs = micros();
-  }
-
-  uint32_t nowUs = micros();
-  if (nowUs - lastImuUs >= IMU_PERIOD_US) {
-    float dt = (nowUs - lastImuUs) / 1e6f;
-    lastImuUs = nowUs;
-    mpu::Sample s;
-    imuOk = mpu::read(s);
-    if (imuOk) {
-      imuErrors = 0;
-      calib::apply(s);
-      updateAttitude(s, dt);
-    } else if (++imuErrors >= IMU_REINIT_AFTER) {
-      Serial.println("[MPU] read failing -> re-init");
-      imuErrors = 0;
-      mpu::begin();
-    }
-  }
-
-  uint32_t nowMs = millis();
-  if (nowMs - lastSendMs >= SEND_INTERVAL_MS) {
-    lastSendMs = nowMs;
-    lightOk = light::read(lightVal);
-
-    NodePacket p = {};
-    p.version      = PACKET_VERSION;
-    p.node_id      = NODE_A;
-    p.flags        = (imuOk && attitudeReady ? FLAG_IMU_OK : 0) | (lightOk ? FLAG_LIGHT_OK : 0) |
-                     (lightOk && light::BH1750 ? FLAG_LIGHT_LUX : 0);
-    p.seq          = ++seq;
-    p.uptime_ms    = nowMs;
-    p.pitch_deg    = outPitch();
-    p.roll_deg     = outRoll();
-    p.gyro_mag_dps = gyroMag;
-    p.light_pct    = lightOk ? lightVal : 0;
-    p.fsr1         = 0;
-    p.fsr2         = 0;
-    esp_err_t err = esp_now_send(gatewayMac, (const uint8_t *)&p, sizeof(p));
-    if (err != ESP_OK) Serial.printf("[NOW] esp_now_send error %d\n", (int)err);
-  }
-
-  if (consecutiveFail >= RESCAN_AFTER_FAILS) {
-    consecutiveFail = 0;
-    Serial.println("[NOW] gateway unreachable -> rescan channel");
-    tuneToGatewayChannel();
-  }
-
-  if (nowMs - lastStatsMs >= STATS_INTERVAL_MS) {
-    lastStatsMs = nowMs;
-    uint32_t ok = sendOk, fail = sendFail;
-    float pdr = (ok + fail) ? 100.0f * ok / (ok + fail) : 0;
-    char lightStr[16];
-    if (lightOk) snprintf(lightStr, sizeof(lightStr), "%.0f%s", lightVal, light::unit());
-    else snprintf(lightStr, sizeof(lightStr), "%s", light::ENABLED ? "n/a" : "off");
-    Serial.printf("[A] seq=%lu pitch=%.1f roll=%.1f gyro=%.1f light=%s | ch=%ld sent ok=%lu fail=%lu (%.1f%%)\n",
-                  (unsigned long)seq, outPitch(), outRoll(), gyroMag, lightStr, (long)currentChannel,
-                  (unsigned long)ok, (unsigned long)fail, pdr);
-  }
-}
+// งานทั้งหมดอยู่ใน task แล้ว -> ลบ loopTask ของ Arduino ทิ้ง (ไม่กิน CPU วนเปล่า)
+void loop() { vTaskDelete(nullptr); }

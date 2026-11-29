@@ -111,7 +111,7 @@
 |---|---|---|
 | Node → Gateway | ESP-NOW unicast 5 Hz | `NodePacket` 35 byte, version check, PDR จากช่องว่างของ `seq` |
 | Gateway → Node | ESP-NOW unicast | `GatewayCommand` 7 byte; node รับเฉพาะจาก `GATEWAY_MAC` |
-| Gateway → NETPIE | MQTT 1883 ทุก 1 s | `@shadow/data/update` (`{"data":{...}}`) → เก็บ Feed 30 วัน |
+| Gateway → NETPIE | MQTT over TLS 8883 ทุก 1 s | `@shadow/data/update` (`{"data":{...}}`) → เก็บ Feed 30 วัน; ตรวจ cert ด้วย root CA ใน `include/netpie_ca.h` |
 | Gateway → Laptop | UDP 4210 ทุก 1 s | JSON เดียวกับ shadow + `app`, `netpie`; broadcast และ unicast ถึง laptop ที่ส่ง hello มา |
 | Laptop → Gateway | UDP 4211 | ผล AI `{"bad","p","present"}` ทุก 1 s, `{"hello":1}` หา gateway, `{"use":mask}` selector |
 | Gateway → Discord | HTTPS webhook | FreeRTOS task แยก, ตรวจ cert ด้วย GTS Root R1/R4, ลองซ้ำ 3 ครั้ง |
@@ -157,7 +157,10 @@ hotspot Samsung บล็อก broadcast → laptop ส่ง hello แบบ u
 | Scalability | ✅ 2 physical node พร้อมกัน, node_id ในทุกข้อความ | 3 คะแนน |
 | E2 Interrupt + deferred | ✅ PIR และปุ่มหยุด (ISR จดเวลา, ทำงานใน loop) | `onPir`, `estop::onEdge` |
 | E8 driver ระดับ register | ✅ MPU6050, BH1750 ผ่าน I2C register โดยตรง | `mpu::`, `light::` ใน Node A |
-| E1, E3, E4, E5, E6, E7 | ❌ ยังไม่ได้ทำ | MQTT ยังเป็น 1883 ไม่มี TLS (E5), ไม่มี ACK/buffer (E4) |
+| E1 FreeRTOS | ✅ Node A: 3 task (imu prio 3 / comms prio 2 / light prio 1) + queue mailbox + I2C mutex + event group | `namespace rtos` ใน Node A |
+| E5 Security | ✅ MQTT over TLS 8883 + ตรวจ cert + credentials, ไม่มี secret ใน repo (CI สแกน) | `include/netpie_ca.h` |
+| E6 OTA | ✅ gateway อัปโหลดผ่าน Wi-Fi มีรหัสผ่าน (ทดสอบแล้ว 29 พ.ย.) | `namespace ota`, `[env:gateway_ota]` |
+| E3, E4, E7 | ❌ ยังไม่ได้ทำ | ไม่มี ACK/buffer ตอน cloud ล่ม (E4) |
 
 ---
 
@@ -175,6 +178,8 @@ hotspot Samsung บล็อก broadcast → laptop ส่ง hello แบบ u
 | AI → ธงขึ้น | 5.0 s ตามที่ออกแบบ (AI BAD 12.4 s → ธง 17.4 s) | Serial ของ gateway |
 | คำสั่ง calibrate gateway → node | ได้รับภายใน 0.1 s, calibrate เสร็จ +2.2 s | Serial 3 บอร์ดพร้อมกัน |
 | Discord | HTTP 204 ทุกข้อความ, ~3.5 s/ข้อความ | log `[NOTIFY] Discord OK` |
+| IMU ของ Node A (E1) | รอบห่างสูงสุด 10.0 ms (ตั้งไว้ 10 ms); ระหว่างสแกน channel 6.6 s ยัง ≤ 10.7 ms | `imu max gap` ใน Serial ของ Node A |
+| ต่อ NETPIE แบบ TLS (E5) | ~1.3 s ตอนบูต | Serial ของ gateway |
 
 ---
 
@@ -184,7 +189,7 @@ hotspot Samsung บล็อก broadcast → laptop ส่ง hello แบบ u
 - **AI ใช้กับคน/ตำแหน่งกล้องใหม่ได้ไม่ดี** → ต้อง `collect` จากตำแหน่งกล้องจริงของคนที่ demo แล้ว `train`
 - **FSR + R 10kΩ ขึ้น 100% ง่าย** ถ้านั่งแล้วเต็มทั้งสองแผ่น การตรวจ "นั่งเอียง" จะใช้ไม่ได้ → เปลี่ยน R เป็น 1–3.3 kΩ
 - **ลิงก์ UDP ไม่มีการยืนยันตัวตน** ใครใน hotspot เดียวกันส่งผล AI / selector ปลอมได้ (แค่ยก/ลดธง) → ใช้ hotspot ของตัวเอง
-- **MQTT ยังไม่เข้ารหัส** (พอร์ต 1883) → ทำ E5 ต้องเปลี่ยนเป็น 1884 + TLS
+- **ลิงก์ ESP-NOW และ UDP ไม่เข้ารหัส** (โจทย์ไม่บังคับสำหรับ node–gateway) ส่วน cloud เข้ารหัสแล้ว (E5)
 - **ช่วง ~20 s แรกหลังบูต gateway** ปุ่มหยุดยังไม่ทำงาน (รอต่อ Wi-Fi ใน setup) — servo อยู่ตำแหน่งธงลง
 - **ไม่มี store-and-forward** ถ้า NETPIE หลุด ข้อมูลช่วงนั้นไม่ขึ้น cloud (dashboard บน laptop ยังเห็น)
 - เกณฑ์ "ที่มืด" 50 lx อาจต่ำ/สูงไปสำหรับห้องที่ demo → ปรับ `DARK_LUX` ใน `rules::`

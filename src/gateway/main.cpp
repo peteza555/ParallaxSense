@@ -28,12 +28,17 @@
 #ifndef PIO_UNIT_TESTING
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
+#include "netpie_ca.h"  // root CA ของ mqtt.netpie.io (E5)
+#include <ArduinoOTA.h>  // E6: อัปโหลด firmware ผ่าน Wi-Fi
 #endif
 #include "packet.h"
 #if __has_include("secrets.h")
 #include "secrets.h"
 #else
 #error "Missing include/secrets.h -> copy include/secrets.h.example to include/secrets.h and fill in real values"
+#endif
+#ifndef OTA_PASSWORD
+#define OTA_PASSWORD ""  // ไม่ตั้งรหัส = ปิด OTA (ไม่เปิด OTA แบบไม่มีรหัส)
 #endif
 #ifndef DISCORD_WEBHOOK_URL
 #define DISCORD_WEBHOOK_URL ""  // secrets.h รุ่นเก่ายังไม่มีบรรทัดนี้ = ปิดการแจ้งเตือน
@@ -57,7 +62,7 @@ static const uint32_t PUBLISH_INTERVAL_MS = 1000;   // ถ้าเปลือ�
 static const uint32_t NODE_TIMEOUT_MS     = 3000;   // ไม่ได้ยิน node เกินนี้ = offline
 static const uint32_t MQTT_RETRY_MS       = 5000;
 static const char    *MQTT_HOST           = "mqtt.netpie.io";
-static const uint16_t MQTT_PORT           = 1883;   // checkpoint ใช้ plain ก่อน; ทำ E5 ค่อยเปลี่ยนเป็น 1884 + TLS
+static const uint16_t MQTT_PORT           = 8883;   // MQTT over TLS ของ NETPIE + ตรวจ cert (E5); 1883 = ไม่เข้ารหัส
 static const char    *TOPIC_SHADOW        = "@shadow/data/update";
 static const char    *TOPIC_AI            = "@msg/ai";  // ผลจาก ai/posture_ai.py บน laptop (device อื่นใน Group เดียวกัน)
 // ลิงก์ตรงกับ laptop ใน hotspot เดียวกัน (UDP) ไม่ต้องผ่าน cloud ไม่ต้องมี device NETPIE ของ laptop
@@ -819,7 +824,12 @@ void begin() {
 }  // namespace notify
 
 // ---------------- Wi-Fi + MQTT ----------------
-WiFiClient   net;
+// E5: MQTT over TLS + ตรวจ cert ของ NETPIE ด้วย root CA ที่ฝังไว้ (include/netpie_ca.h) + Client ID/Token/Secret
+#ifndef PIO_UNIT_TESTING
+WiFiClientSecure net;
+#else
+WiFiClient net;  // unit test บนคอมไม่มี TLS
+#endif
 PubSubClient mqtt(net);
 static uint32_t publishCount = 0;
 
@@ -1015,6 +1025,42 @@ void publishShadow() {
   Serial.printf("[MQTT] %s #%lu %s\n", ok ? "published" : "PUBLISH FAILED", (unsigned long)publishCount, j.s);
 }
 
+// ---------------- OTA: อัปเดต firmware ผ่าน Wi-Fi (E6) ----------------
+// pio run -e gateway_ota -t upload  (รหัสอ่านจาก OTA_PASSWORD ใน secrets.h ผ่าน tools/ota_auth.py)
+// เริ่มเมื่อ Wi-Fi ต่อได้ครั้งแรก (ไม่ต้องรอใน setup) | ระหว่างอัปเดต loop หยุด -> เอาธงลงและตัด servo ก่อน
+namespace ota {
+bool started = false;
+
+void handle() {
+#ifndef PIO_UNIT_TESTING
+  if (!OTA_PASSWORD[0]) return;
+  if (!started) {
+    if (WiFi.status() != WL_CONNECTED) return;
+    ArduinoOTA.setHostname("parallaxsense-gw");  // -> parallaxsense-gw.local
+    ArduinoOTA.setPassword(OTA_PASSWORD);
+    ArduinoOTA.onStart([]() {
+      Serial.println("[OTA] update start: flag down, servo off");
+      servo::write(SERVO_DOWN_DEG);
+      delay(servo::HOLD_MS);
+      servo::setDuty(0);
+    });
+    ArduinoOTA.onProgress([](unsigned int done, unsigned int total) {
+      static unsigned int lastPct = 101;
+      unsigned int pct = total ? done * 100 / total : 0;
+      if (pct / 10 != lastPct / 10) Serial.printf("[OTA] %u%%\n", pct);
+      lastPct = pct;
+    });
+    ArduinoOTA.onEnd([]() { Serial.println("[OTA] done -> reboot"); });
+    ArduinoOTA.onError([](ota_error_t e) { Serial.printf("[OTA] error %u (1=auth 2=begin 3=connect 4=receive 5=end)\n", (unsigned)e); });
+    ArduinoOTA.begin();
+    started = true;
+    Serial.printf("[OTA] ready: parallaxsense-gw.local / %s (password protected)\n", WiFi.localIP().toString().c_str());
+  }
+  ArduinoOTA.handle();
+#endif
+}
+}  // namespace ota
+
 // ---------------- Main ----------------
 void setup() {
   Serial.begin(115200);
@@ -1045,6 +1091,9 @@ void setup() {
   esp_now_register_recv_cb(onRecv);
   Serial.println("[NOW] ready, waiting for nodes ...");
 
+#ifndef PIO_UNIT_TESTING
+  net.setCACert(NETPIE_ROOT_CA);
+#endif
   mqtt.setServer(MQTT_HOST, MQTT_PORT);
   mqtt.setCallback(onMqttMessage);
   mqtt.setBufferSize(1024);
@@ -1071,6 +1120,7 @@ void loop() {
 
   ensureMqtt();
   mqtt.loop();
+  ota::handle();
 
   if (now - lastPublishMs >= PUBLISH_INTERVAL_MS) {
     lastPublishMs = now;

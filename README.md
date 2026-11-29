@@ -238,10 +238,24 @@ pio test -e native     # unit test logic ของ gateway: PDR, online/offline,
 
 ทุกครั้งที่ push, GitHub Actions จะรัน unit test, build firmware ทั้งสองบอร์ด และสแกนหา secret ที่หลุดเข้า git
 
-## งานหลัง checkpoint
+## Embedded Engineering Depth (E1–E8)
 
-- E4: gateway ส่ง ACK ตาม `seq` + buffer ลง LittleFS ตอน NETPIE หลุด
-- E5: เปลี่ยนเป็น `WiFiClientSecure` + พอร์ต 1884 (MQTTS ของ NETPIE)
-- E1: แยก sampling / filter / comms / watchdog เป็น FreeRTOS tasks บน Node A
-- E2: ใช้ขา INT ของ MPU6050 เป็น interrupt แทนการวน poll
-- E6: เพิ่ม env OTA (`upload_protocol = espota`)
+| ข้อ | ทำอะไร | ดูที่ |
+|---|---|---|
+| **E1** FreeRTOS | Node A แยกเป็น 3 task: `imu` prio 3 (10 ms), `comms` prio 2 (200 ms), `light` prio 1 (200 ms) สื่อสารด้วย queue แบบ mailbox, mutex ของสาย I2C, event group สั่ง calibrate | `namespace rtos` ใน `src/node_a/main.cpp` |
+| **E2** Interrupt | PIR และปุ่มหยุด: ISR จดแค่เวลา งานทำใน loop | `onPir`, `estop::onEdge` ใน gateway |
+| **E5** Security | MQTT over TLS พอร์ต **8883** ตรวจ cert ด้วย root CA ที่ฝังไว้ + Client ID/Token/Secret, secret อยู่ใน `secrets.h` (.gitignore) + CI สแกน secret | `include/netpie_ca.h`, `MQTT_PORT` |
+| **E6** OTA | gateway อัปเดต firmware ผ่าน Wi-Fi มีรหัสผ่าน | `namespace ota`, `[env:gateway_ota]`, `tools/ota_auth.py` |
+| **E8** Driver | MPU6050 และ BH1750 เขียนเองระดับ register ผ่าน I2C | `namespace mpu`, `namespace light` ใน Node A |
+
+**OTA (E6) ใช้ยังไง**
+1. ตั้ง `OTA_PASSWORD` ใน `include/secrets.h` แล้ว upload gateway ผ่าน USB ครั้งแรก (Serial ขึ้น `[OTA] ready`)
+2. ครั้งแรกถ้า Windows Firewall เด้งถาม Python ให้กด **Allow** (บอร์ดต้องเชื่อมกลับมาดึงไฟล์จาก laptop)
+   ถ้าไม่เด้งแล้วขึ้น `No response from device` ให้เปิดเฉพาะพอร์ตนี้ด้วย PowerShell แบบ **Run as administrator**:
+   ```powershell
+   New-NetFirewallRule -DisplayName "PlatformIO OTA 45678" -Direction Inbound -Protocol TCP -LocalPort 45678 -Action Allow
+   ```
+3. `pio run -e gateway_ota -t upload` (หา `parallaxsense-gw.local` ไม่เจอ → `--upload-port <IP จาก Serial>`)
+   รหัสอ่านจาก `secrets.h` เอง ระหว่างอัปเดตธงลงและ servo ถูกตัด
+
+ยังไม่ได้ทำ: E3 (low power), E4 (ACK + store-and-forward), E7 (AI บน MCU)

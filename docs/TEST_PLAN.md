@@ -105,6 +105,22 @@ CI (`.github/workflows/ci.yml`) รันทุกครั้งที่ push 
 | F-10 | Discord ใช้ไม่ได้ | ปิดเน็ต hotspot หรือใช้ URL ผิด | ลองซ้ำ 3 ครั้ง (`Discord HTTP ...`), ระบบหลักไม่สะดุด | ⏳ |
 | F-11 | ไฟตกตอน servo ขยับ | ใช้สาย USB ยาว/เล็ก แล้วยกธงหลายครั้ง | ถ้ารีบูต Discord บอก "ไฟตก (brownout)" | ⏳ |
 | F-12 | ไฟดับตอนธงขึ้น | ถอดไฟ gateway ขณะธงขึ้น แล้วเสียบ | บูตมาธงลง, เริ่มนับใหม่ | ⏳ |
+| F-13 | Gateway ดับชั่วคราว (node ฝั่งเดียวยังเปิด) | กด reset gateway ค้าง 8 s แล้วปล่อย | Node A ส่งไม่ถึง 15 ครั้ง → สแกน channel ใหม่ → ส่งต่อได้เอง | ✅ 29 พ.ย. (สแกน 6.6 s แล้วกลับมาส่ง 100%) |
+
+
+## 4.1 Embedded Engineering Depth (E1, E5, E6)
+
+| ID | กรณี | ขั้นตอน | คาดหวัง | ผล |
+|---|---|---|---|---|
+| D-01 | E1 รอบ IMU สม่ำเสมอ | ดู `imu max gap` ใน Serial ของ Node A | ≈ 10 ms ทุกรอบ | ✅ 29 พ.ย. (10.0 ms) |
+| D-02 | E1 งานช้าไม่บล็อก IMU | ทำ F-13 (comms task สแกน channel ~6 s) | `imu max gap` ยังใกล้ 10 ms | ✅ 29 พ.ย. (10.7 ms ระหว่างสแกน 6.6 s) |
+| D-03 | E1 calibrate ผ่าน event group | กดปุ่ม BOOT ที่ Node A / กดปุ่ม gateway ค้าง 3 s | `[CAL] ...` ทำงาน, มุมกลับเป็น 0° | ⏳ (ยังไม่ได้ลองหลังแยก task) |
+| D-04 | E1 I2C mutex | เปิดทิ้ง ≥ 10 นาที (imu กับ light ใช้สาย I2C ร่วมกัน) | ไม่มี `read failing`, lux และมุมไม่กระโดด | ⏳ |
+| D-05 | E5 MQTT over TLS | บูต gateway ดู Serial | `connecting to NETPIE ... OK` ที่พอร์ต 8883, publish ทุก 1 s | ✅ 29 พ.ย. (~1.3 s) |
+| D-06 | E5 ตรวจ cert จริง | ใส่ root CA ผิดใน `include/netpie_ca.h` แล้ว upload | ต่อ NETPIE ไม่ได้ (พิสูจน์ว่าไม่ได้ `setInsecure`) | ⏳ |
+| D-07 | E5 ไม่มี secret ใน repo | ดูผล CI job `secret-scan` (gitleaks) | ผ่าน | ✅ (CI ทุก push) |
+| D-08 | E6 OTA | `pio run -e gateway_ota -t upload --upload-port <IP>` | อัปโหลดผ่าน Wi-Fi, บอร์ดรีบูตเป็นรุ่นใหม่, ธงลงระหว่างอัปเดต | ✅ 29 พ.ย. (อัปโหลด ~1 MB ผ่าน Wi-Fi `Result: OK`, gateway รีบูตทันทีและกลับมาต่อ NETPIE + node ครบ) |
+| D-09 | E6 รหัสผิด | ใส่ `OTA_PASSWORD` ผิดใน `secrets.h` แล้ว upload OTA | `Authenticating...FAIL` ไม่มีการเขียน firmware | ⏳ |
 
 ---
 
