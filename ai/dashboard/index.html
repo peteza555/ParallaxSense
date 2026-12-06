@@ -158,7 +158,7 @@ details summary { cursor: pointer; color: var(--ink-2); font-size: 13px; margin-
         <div class="st" id="st-present"><div class="ic" aria-hidden="true">?</div><div><div class="lbl">มีคนนั่งไหม</div><div class="val">—</div><div class="note"></div></div></div>
       </div>
       <div class="metrics">
-        <div class="mt"><div class="lbl">คอ ก้ม/เงย (Node A)</div><div class="val" id="m-pitch">—</div><div class="note" id="m-pitch-n">เกณฑ์ ±20°</div></div>
+        <div class="mt"><div class="lbl">คอ ก้ม/เงย (Node A)</div><div class="val" id="m-pitch">—</div><div class="note" id="m-pitch-n">เกณฑ์ ±25°</div></div>
         <div class="mt"><div class="lbl">ระยะจากจอ</div><div class="val" id="m-dist">—</div><div class="note" id="m-dist-n">ใกล้กว่า 40 cm = ไม่ดี</div></div>
         <div class="mt"><div class="lbl">แรงกดเบาะ (Node B)</div><div class="two"><div class="val" id="m-fsr1">—</div><div class="val" id="m-fsr2">—</div></div><div class="note">FSR 1 · FSR 2</div></div>
         <div class="mt"><div class="lbl">ความสว่าง</div><div class="val" id="m-light">—</div><div class="note" id="m-light-n">BH1750 ที่ Node A</div></div>
@@ -181,7 +181,7 @@ details summary { cursor: pointer; color: var(--ink-2); font-size: 13px; margin-
       </div>
     </div>
     <div class="charts" style="margin-top:14px">
-      <div class="chart" id="ch-pitch"><h3>มุมคอ ก้ม/เงย</h3><div class="csub">องศา · พื้นที่สีแดง = เกิน ±20° (นับว่าก้ม)</div><div class="plot"></div></div>
+      <div class="chart" id="ch-pitch"><h3>มุมคอ ก้ม/เงย</h3><div class="csub">องศา · พื้นที่สีแดง = เกิน ±25° (นับว่าก้ม)</div><div class="plot"></div></div>
       <div class="chart" id="ch-dist"><h3>ระยะจากจอ</h3><div class="csub">cm · พื้นที่สีแดง = ใกล้กว่า 40 cm</div><div class="plot"></div></div>
       <div class="chart" id="ch-fsr"><h3>แรงกดเบาะ</h3><div class="csub">% ของสเกลเต็ม</div><div class="legend"><span><i style="background:var(--s1)"></i>FSR 1</span><span><i style="background:var(--s2)"></i>FSR 2</span></div><div class="plot"></div></div>
       <div class="chart" id="ch-ai"><h3>AI: ความน่าจะเป็นท่าไม่ดี</h3><div class="csub">0–1 · พื้นที่สีแดง = เกิน 0.6 (AI ตัดสินว่าไม่ดี)</div><div class="plot"></div></div>
@@ -292,7 +292,7 @@ function render(s) {
   const pitch = gw.a_online ? gw.a_pitch : null;
   $("m-pitch").innerHTML = "";
   $("m-pitch").append(fmt(pitch, 1), unit("°"));
-  setNote("m-pitch-n", pitch != null && Math.abs(pitch) > 20, "เกิน ±20° (ก้ม)", gw.a_online ? "เกณฑ์ ±20°" : "Node A offline");
+  setNote("m-pitch-n", pitch != null && Math.abs(pitch) > 25, "เกิน ±25° (ก้ม)", gw.a_online ? "เกณฑ์ ±25°" : "Node A offline");
   $("m-dist").innerHTML = "";
   $("m-dist").append(fmt(gw.gw_dist_cm, 0), unit("cm"));
   setNote("m-dist-n", gw.gw_dist_cm != null && gw.gw_dist_cm < 40, "ใกล้จอเกินไป", "ใกล้กว่า 40 cm = ไม่ดี");
@@ -314,7 +314,7 @@ function render(s) {
 
 // ---------------- selector (bit ต้องตรงกับ rules::Src ใน src/gateway/main.cpp) ----------------
 const SOURCES = [
-  { bit: 1,  name: "คอก้ม",          th: "Node A ก้ม/เงยเกิน 20°",            has: (g) => g.a_online && g.a_pitch != null },
+  { bit: 1,  name: "คอก้ม",          th: "Node A ก้ม/เงยเกิน 25°",            has: (g) => g.a_online && g.a_pitch != null },
   { bit: 2,  name: "ใกล้จอ",          th: "HC-SR04 ใกล้กว่า 40 cm",             has: (g) => g.gw_dist_cm != null },
   { bit: 4,  name: "AI กล้อง",        th: "MediaPipe + RandomForest",          has: (g, ai) => ai },
   { bit: 8,  name: "นั่งเอียง",        th: "FSR ซ้าย/ขวาต่างจากตอน calibrate >30%", has: (g) => g.b_online && g.b_fsr1 != null },
@@ -407,7 +407,7 @@ function renderHealth(s, gw, ai, aiFresh) {
 // ---------------- charts (SVG, crosshair + tooltip) ----------------
 const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
 const CHARTS = [
-  { id: "ch-pitch", series: [{ key: "pitch", label: "มุมคอ", color: "--s1", d: 1, u: "°" }], min: -45, max: 45, bad: [[20, Infinity], [-Infinity, -20]], ref: [20, -20, 0] },
+  { id: "ch-pitch", series: [{ key: "pitch", label: "มุมคอ", color: "--s1", d: 1, u: "°" }], min: -45, max: 45, bad: [[25, Infinity], [-Infinity, -25]], ref: [25, -25, 0] },
   { id: "ch-dist", series: [{ key: "dist", label: "ระยะ", color: "--s1", d: 0, u: " cm" }], min: 0, max: 160, bad: [[-Infinity, 40]], ref: [40] },
   { id: "ch-fsr", series: [{ key: "fsr1", label: "FSR 1", color: "--s1", d: 0, u: "%" }, { key: "fsr2", label: "FSR 2", color: "--s2", d: 0, u: "%" }], min: 0, max: 100, bad: [], ref: [] },
   { id: "ch-ai", series: [{ key: "p_bad", label: "p ท่าไม่ดี", color: "--s1", d: 2, u: "" }], min: 0, max: 1, bad: [[0.6, Infinity]], ref: [0.6] },

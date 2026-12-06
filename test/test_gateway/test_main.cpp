@@ -181,7 +181,7 @@ static int countHas(const std::vector<std::string> &v, const char *needle) {
   return n;
 }
 
-static void sendPkt(uint32_t seq, uint8_t flags, uint8_t version = PACKET_VERSION, float pitch = -23.45f) {
+static void sendPkt(uint32_t seq, uint8_t flags, uint8_t version = PACKET_VERSION, float pitch = -28.45f) {
   NodePacket p = {};
   p.version      = version;
   p.node_id      = NODE_A;
@@ -232,7 +232,7 @@ void test_pdr_counts_gaps_and_ignores_duplicates() {
   TEST_ASSERT_TRUE_MESSAGE(has(p, "\"a_online\":1"), p.c_str());
   TEST_ASSERT_TRUE_MESSAGE(has(p, "\"a_seq\":10"), p.c_str());
   TEST_ASSERT_TRUE_MESSAGE(has(p, "\"a_pdr\":80.0"), p.c_str());
-  TEST_ASSERT_TRUE_MESSAGE(has(p, "\"a_pitch\":-23.5"), p.c_str());
+  TEST_ASSERT_TRUE_MESSAGE(has(p, "\"a_pitch\":-28.5"), p.c_str());
   TEST_ASSERT_TRUE_MESSAGE(has(p, "\"a_light\":100"), p.c_str());
 }
 
@@ -290,13 +290,13 @@ static void runFor(uint32_t from, uint32_t to, float pitch, bool sendNode = true
 }
 
 void test_flag_rises_only_after_slouching_5s() {
-  runFor(10000, 14000, -23.45f);  // ก้ม 23° มา 4 วินาที -> ยังไม่ยก
+  runFor(10000, 14000, -28.45f);  // ก้ม 28° มา 4 วินาที -> ยังไม่ยก
   TEST_ASSERT_FALSE(alert.flagUp);
   TEST_ASSERT_TRUE(alert.slouch);
-  runFor(14100, 15500, -23.45f);  // เกิน 5 วินาที -> ยกธง
+  runFor(14100, 15500, -28.45f);  // เกิน 5 วินาที -> ยกธง
   TEST_ASSERT_TRUE(alert.flagUp);
   TEST_ASSERT_TRUE_MESSAGE(has(published.back(), "\"gw_flag\":1"), published.back().c_str());
-  runFor(15600, 16500, -23.45f);  // ส่งพัลส์ครบแล้วหยุด PWM (servo ไม่สั่น)
+  runFor(15600, 16500, -28.45f);  // ส่งพัลส์ครบแล้วหยุด PWM (servo ไม่สั่น)
   TEST_ASSERT_EQUAL_UINT32(0, servo_duty);
   TEST_ASSERT_EQUAL_INT(SERVO_UP_DEG, servo::angle);
 }
@@ -396,15 +396,15 @@ static void tick(uint32_t t, float pitch) { runFor(t, t, pitch); }
 
 void test_stop_button_lowers_flag_and_blocks_alert() {
   uint32_t t0 = fake_ms + 100;
-  runFor(t0, t0 + 6000, -23.45f);  // ก้มนานเกิน 5 s -> ธงขึ้น
+  runFor(t0, t0 + 6000, -28.45f);  // ก้มนานเกิน 5 s -> ธงขึ้น
   TEST_ASSERT_TRUE(alert.flagUp);
   fake_btn = LOW;  // กด
-  tick(t0 + 6100, -23.45f);
+  tick(t0 + 6100, -28.45f);
   TEST_ASSERT_TRUE(estop::stopped);
   TEST_ASSERT_FALSE(alert.flagUp);
   TEST_ASSERT_EQUAL_INT(SERVO_DOWN_DEG, servo::angle);
   fake_btn = HIGH;  // ปล่อย -> ยังหยุดอยู่ ถึงจะยังก้มต่อ
-  runFor(t0 + 6200, t0 + 13000, -23.45f);
+  runFor(t0 + 6200, t0 + 13000, -28.45f);
   TEST_ASSERT_TRUE(estop::stopped);
   TEST_ASSERT_FALSE(alert.flagUp);
   TEST_ASSERT_EQUAL_UINT32(0, servo_duty);  // ลงแล้วตัด PWM
@@ -414,13 +414,13 @@ void test_stop_button_lowers_flag_and_blocks_alert() {
 void test_short_press_resumes_and_needs_5s_again() {
   uint32_t t0 = fake_ms + 100;
   fake_btn = LOW;
-  tick(t0, -23.45f);
+  tick(t0, -28.45f);
   fake_btn = HIGH;
-  tick(t0 + 100, -23.45f);
+  tick(t0 + 100, -28.45f);
   TEST_ASSERT_FALSE(estop::stopped);
-  runFor(t0 + 200, t0 + 4000, -23.45f);  // เริ่มนับใหม่ ยังไม่ครบ 5 s
+  runFor(t0 + 200, t0 + 4000, -28.45f);  // เริ่มนับใหม่ ยังไม่ครบ 5 s
   TEST_ASSERT_FALSE(alert.flagUp);
-  runFor(t0 + 4100, t0 + 5500, -23.45f);
+  runFor(t0 + 4100, t0 + 5500, -28.45f);
   TEST_ASSERT_TRUE(alert.flagUp);
 }
 
@@ -437,11 +437,11 @@ void test_hold_3s_calibrates_all_nodes_then_resumes() {
   sentCmds.clear();
   uint32_t t0 = fake_ms + 100;
   fake_btn = LOW;
-  runFor(t0, t0 + 2900, -23.45f);
+  runFor(t0, t0 + 2900, -28.45f);
   TEST_ASSERT_TRUE(estop::stopped);  // หยุดตั้งแต่กดลง
   TEST_ASSERT_FALSE(estop::calibrating);
   TEST_ASSERT_EQUAL_UINT32(0, sentCmds.size());
-  runFor(t0 + 3000, t0 + 3500, -23.45f);  // ครบ 3 s: ส่งทันที แล้วส่งซ้ำทุก 250 ms เพราะยังไม่ได้ ACK
+  runFor(t0 + 3000, t0 + 3500, -28.45f);  // ครบ 3 s: ส่งทันที แล้วส่งซ้ำทุก 250 ms เพราะยังไม่ได้ ACK
   TEST_ASSERT_TRUE(estop::calibrating);
   TEST_ASSERT_EQUAL_UINT32(2, sentCmds.size());  // node A คือ peer ตัวเดียว: t+3000, t+3300
   const uint8_t macA[6] = {1, 2, 3, 4, 5, 6};
@@ -455,7 +455,7 @@ void test_hold_3s_calibrates_all_nodes_then_resumes() {
   TEST_ASSERT_NOT_EQUAL(0, sentCmds[0].c.cmd_id);
   sendAck(NODE_A, sentCmds[0].c.cmd_id - 2);       // ACK ของคำสั่งเก่า -> ไม่นับ
   sendAck(NODE_A, sentCmds[0].c.cmd_id, 0x00);     // magic ผิด -> ไม่นับ
-  runFor(t0 + 3600, t0 + 3600, -23.45f);
+  runFor(t0 + 3600, t0 + 3600, -28.45f);
   TEST_ASSERT_EQUAL_UINT32(3, sentCmds.size());
   sendAck(NODE_A, sentCmds[0].c.cmd_id);           // node A ตอบแล้ว -> หยุดส่งซ้ำ
   fake_btn = HIGH;  // ปล่อยระหว่าง calibrate: ยังหยุด รอจนครบเวลา
@@ -513,17 +513,17 @@ void test_notify_flag_with_reason_once_per_minute() {
   drainNotify();
   notify::flagMsgSent = false;  // ไม่สนธงจาก test ก่อน ๆ
   uint32_t t0 = fake_ms + 100;
-  runFor(t0, t0 + 6000, -23.45f);
+  runFor(t0, t0 + 6000, -28.45f);
   TEST_ASSERT_TRUE(alert.flagUp);
   auto msgs = drainNotify();
   TEST_ASSERT_EQUAL_INT(1, countHas(msgs, "ธงเตือนขึ้นแล้ว"));
-  TEST_ASSERT_EQUAL_INT(1, countHas(msgs, "ก้ม/เงย -23° (เกิน 20°)"));
+  TEST_ASSERT_EQUAL_INT(1, countHas(msgs, "ก้ม/เงย -28° (เกิน 25°)"));
   runFor(t0 + 6100, t0 + 7000, 2.0f);  // นั่งตรง ธงลง
-  runFor(t0 + 7100, t0 + 13000, -23.45f);  // ก้มอีกภายใน 1 นาที -> ธงขึ้นแต่ไม่แจ้งซ้ำ
+  runFor(t0 + 7100, t0 + 13000, -28.45f);  // ก้มอีกภายใน 1 นาที -> ธงขึ้นแต่ไม่แจ้งซ้ำ
   TEST_ASSERT_TRUE(alert.flagUp);
   TEST_ASSERT_EQUAL_INT(0, countHas(drainNotify(), "ธงเตือนขึ้นแล้ว"));
   runFor(t0 + 13100, t0 + 14000, 2.0f);
-  runFor(t0 + 60000, t0 + 66000, -23.45f);  // เกิน 1 นาทีแล้ว -> แจ้งได้อีก
+  runFor(t0 + 60000, t0 + 66000, -28.45f);  // เกิน 1 นาทีแล้ว -> แจ้งได้อีก
   TEST_ASSERT_EQUAL_INT(1, countHas(drainNotify(), "ธงเตือนขึ้นแล้ว"));
   runFor(t0 + 66100, t0 + 67000, 2.0f);
 }

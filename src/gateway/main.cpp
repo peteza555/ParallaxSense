@@ -78,7 +78,7 @@ static const int      MAX_NODES           = 4;
 static const uint32_t PIR_HOLD_MS         = 30000;  // เห็นการเคลื่อนไหวล่าสุดภายใน 30 s = มีคนอยู่
 static const float    PRESENT_CM          = 120.0f; // หรือ ultrasonic เจออะไรใกล้กว่านี้ = มีคนอยู่
 static const float    TOO_CLOSE_CM        = 40.0f;  // ใกล้จอเกินนี้ = ไม่ดี
-static const float    SLOUCH_PITCH_DEG    = 20.0f;  // ก้ม/เงยเกินนี้ (หลัง calibrate นั่งตรง = 0°) = ไม่ดี
+static const float    SLOUCH_PITCH_DEG    = 25.0f;  // ก้ม/เงยเกินนี้ (หลัง calibrate นั่งตรง = 0°) = ไม่ดี
 static const uint32_t ALERT_AFTER_MS      = 5000;   // ต้องไม่ดีต่อเนื่องนานเท่านี้ก่อนยกธง (กันธงกระพริบ)
 static const int      SERVO_DOWN_DEG      = 10;     // ธงลง (เลี่ยง 0/180 ที่ servo บางตัวครางชนสุด)
 static const int      SERVO_UP_DEG        = 100;    // ธงขึ้น
