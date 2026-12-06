@@ -4,7 +4,7 @@
 Node A (ESP32: MPU6050 + BH1750) --ESP-NOW--> Gateway (ESP32: HC-SR04 + PIR + servo ธง) --MQTT--> NETPIE2020 --> Freeboard dashboard
 ```
 
-> สรุประบบทั้งหมด + เทียบเกณฑ์: [docs/SYSTEM_SUMMARY.md](docs/SYSTEM_SUMMARY.md) · test case และผลทดสอบ: [docs/TEST_PLAN.md](docs/TEST_PLAN.md)
+> สรุประบบทั้งหมด + เทียบเกณฑ์: [docs/SYSTEM_SUMMARY.md](docs/SYSTEM_SUMMARY.md) · test case และผลทดสอบ: [docs/TEST_PLAN.md](docs/TEST_PLAN.md) · โจทย์และเกณฑ์ให้คะแนนจากอาจารย์: [docs/FINAL_PROJECT_SPEC_2026.pdf](docs/FINAL_PROJECT_SPEC_2026.pdf) · ไลบรารีที่ใช้: [Credits](#credits--ซอฟต์แวร์และข้อมูลอ้างอิงจากภายนอก)
 
 สำหรับ workflow การส่ง contribution ดู [CONTRIBUTING.md](CONTRIBUTING.md)
 วิธีเก็บข้อมูล AI ดู [ai/data/README.md](ai/data/README.md)
@@ -276,3 +276,37 @@ pio test -e native     # unit test logic ของ gateway: PDR, online/offline,
 - ข้อจำกัด: buffer อยู่ใน RAM ไฟดับ/รีบูตระหว่างหลุด = ข้อมูลที่พักไว้หาย, ส่งแบบ at-least-once (ถ้า ACK หล่น อาจได้ข้อมูลซ้ำที่เวลาเดียวกัน)
 
 ยังไม่ได้ทำ: E3 (low power), E7 (AI บน MCU)
+
+## Credits / ซอฟต์แวร์และข้อมูลอ้างอิงจากภายนอก
+
+โค้ดใน `src/`, `include/`, `ai/`, `tools/`, `test/` และแบบกล่องใน `hardware/` กลุ่มเขียนเอง ส่วนที่ใช้ของคนอื่นมีดังนี้
+
+**Firmware (ESP32)**
+
+| ใช้อะไร | ใช้ทำอะไร | License |
+|---|---|---|
+| [Arduino-ESP32 core](https://github.com/espressif/arduino-esp32) (Espressif) | `WiFi`, `WiFiClientSecure`, `HTTPClient`, `Wire`, `Preferences`, `ArduinoOTA`, ESP-NOW / `esp_wifi` จาก ESP-IDF | LGPL-2.1 / Apache-2.0 |
+| [PubSubClient](https://github.com/knolleary/pubsubclient) (Nick O'Leary) | MQTT client ต่อ NETPIE | MIT |
+| [PlatformIO](https://platformio.org) + [Unity](https://github.com/ThrowTheSwitch/Unity) | build, upload, OTA (`espota`) และ unit test (`pio test -e native`) | Apache-2.0 / MIT |
+| Root CA สาธารณะสำหรับตรวจ cert ของ TLS | NETPIE (`include/netpie_ca.h`: USERTrust RSA, Sectigo R46) จาก [Mozilla CA bundle (certifi)](https://github.com/certifi/python-certifi) · Discord (`DISCORD_ROOT_CA` ใน gateway: GTS Root R1/R4) จาก [Google Trust Services](https://pki.goog/repository/) | cert สาธารณะ |
+
+ไดรเวอร์ MPU6050 และ BH1750 (E8) เขียนเองจาก datasheet / register map ของผู้ผลิต: *MPU-6000/MPU-6050 Register Map and Descriptions* (InvenSense) และ *BH1750FVI datasheet* (ROHM)
+
+**AI และ dashboard บน laptop** (`ai/requirements.txt`)
+
+| ใช้อะไร | ใช้ทำอะไร | License |
+|---|---|---|
+| [MediaPipe](https://github.com/google-ai-edge/mediapipe) + โมเดล Pose Landmarker (lite) ของ Google | หาจุดโครงร่างร่างกายจากภาพกล้อง (โมเดลดาวน์โหลดตอนรัน ไม่ได้อยู่ใน repo) | Apache-2.0 |
+| [scikit-learn](https://scikit-learn.org) | RandomForest จำแนกท่านั่ง (เทรนเองจากข้อมูลใน `ai/data/`) | BSD-3-Clause |
+| [OpenCV](https://opencv.org), [NumPy](https://numpy.org), [joblib](https://joblib.readthedocs.io) | อ่านกล้อง / วาดภาพ, คำนวณ, บันทึกโมเดล | Apache-2.0 / BSD-3-Clause |
+| [Eclipse Paho MQTT](https://github.com/eclipse/paho.mqtt.python) | ส่งผล AI ขึ้น NETPIE | EPL-2.0 / EDL-1.0 |
+
+หน้า dashboard (`ai/dashboard/index.html`) เขียนเองทั้งหมด ไม่ใช้ไลบรารีภายนอก (กราฟเป็น SVG เขียนเอง)
+
+**Cloud / แจ้งเตือน / ฮาร์ดแวร์**
+
+- [NETPIE2020](https://netpie.io) (NECTEC): MQTT broker, Feed เก็บ raw data และ Freeboard dashboard
+- [Discord Webhooks](https://discord.com/developers/docs/resources/webhook): แจ้งเตือน
+- [OpenSCAD](https://openscad.org): ใช้ออกแบบกล่อง `.scad` → `.stl`
+
+**เครื่องมือ AI ที่ใช้ช่วยพัฒนา:** Claude Code (Anthropic) ช่วยเขียน / รีวิวโค้ดและเอกสาร (รายละเอียดว่าใช้กับส่วนไหนอยู่ในรายงาน ตามข้อ 4.6 ของโจทย์)
