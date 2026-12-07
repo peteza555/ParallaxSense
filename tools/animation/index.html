@@ -1,0 +1,742 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<title>ParallaxSense — node animation</title>
+<style>
+  :root { --ink: #1d1b2f; }
+  html, body { margin: 0; background: #111; font-family: "Leelawadee UI", Tahoma, sans-serif; }
+  #stage { position: relative; width: 1920px; height: 1080px; overflow: hidden; background: #7fd1f7; transform-origin: 0 0; }
+  #stage svg { position: absolute; inset: 0; width: 1920px; height: 1080px; }
+  text { font-family: "Leelawadee UI", Tahoma, sans-serif; font-weight: 700; }
+  .ink { stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; }
+  #controls { position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 12px; align-items: center;
+    padding: 10px 16px; background: rgba(0,0,0,.75); color: #fff; font: 15px "Leelawadee UI", sans-serif; }
+  #controls button { font: inherit; padding: 6px 16px; border-radius: 6px; border: 0; cursor: pointer; }
+  #controls input { flex: 1; }
+  body.render #controls { display: none; }
+</style>
+</head>
+<body>
+<div id="stage">
+<!-- ================= WORLD (กล้องขยับด้วย viewBox) ================= -->
+<svg id="world" viewBox="330 210 1320 742.5" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <radialGradient id="screenGlow" cx="0" cy="0.5" r="1">
+      <stop offset="0" stop-color="#bff6ff" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#bff6ff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- ผนังและพื้น -->
+  <g id="room">
+    <rect x="-2000" y="-2000" width="5920" height="2880" fill="#7fd1f7"/>
+    <circle cx="1560" cy="300" r="150" fill="#9ddcfa"/>
+    <circle cx="360" cy="800" r="160" fill="#9ddcfa"/>
+    <g id="window" class="ink" stroke-width="8">
+      <rect x="360" y="250" width="200" height="170" rx="12" fill="#e6f8ff"/>
+      <line x1="460" y1="250" x2="460" y2="420"/>
+      <line x1="360" y1="335" x2="560" y2="335"/>
+    </g>
+    <g id="clock" class="ink" stroke-width="8">
+      <circle cx="455" cy="560" r="40" fill="#fff"/>
+      <line x1="455" y1="560" x2="455" y2="533"/>
+      <line x1="455" y1="560" x2="474" y2="569"/>
+    </g>
+    <rect x="-2000" y="880" width="5920" height="2000" fill="#ffc94a"/>
+    <line class="ink" x1="-2000" y1="880" x2="3920" y2="880" stroke-width="8"/>
+  </g>
+
+  <!-- โต๊ะ -->
+  <g id="desk" class="ink" stroke-width="8">
+    <rect x="1060" y="626" width="26" height="254" fill="#d4612a"/>
+    <rect x="1500" y="626" width="26" height="254" fill="#d4612a"/>
+    <rect x="900" y="600" width="660" height="28" rx="6" fill="#ff9a5a"/>
+  </g>
+
+  <!-- laptop (มองด้านข้าง จอหันหาผู้ใช้) -->
+  <g id="laptop">
+    <polygon id="glow" points="1160,410 1160,590 820,520 820,330" fill="url(#screenGlow)"/>
+    <g class="ink" stroke-width="7">
+      <rect x="930" y="586" width="206" height="14" rx="5" fill="#e9eef5"/>
+      <polygon points="1124,592 1140,592 1182,402 1166,398" fill="#e9eef5"/>
+      <line x1="1158" y1="582" x2="1194" y2="420" stroke="#6ee7ff" stroke-width="5" opacity="0"/>
+    </g>
+    <circle id="webcam" cx="1170" cy="414" r="5" fill="var(--ink)"/>
+  </g>
+
+  <!-- Gateway (กล่องปริ้นต์ 3D ข้างจอ, หน้ากล่องที่มี HC-SR04 + PIR หันไปทางผู้ใช้ = ซ้าย) -->
+  <g id="gateway">
+    <g id="flag" class="ink" stroke-width="7">
+      <!-- ธงลง (ตำแหน่งปลอดภัย) = หมุนนอนไปด้านหลัง -->
+      <line x1="1262" y1="486" x2="1262" y2="370"/>
+      <path d="M1262 372 L1340 392 L1262 414 Z" fill="#ffd23f"/>
+    </g>
+    <g class="ink" stroke-width="8">
+      <rect x="1214" y="500" width="150" height="100" rx="10" fill="#ffffff"/>
+      <rect x="1208" y="488" width="162" height="16" rx="6" fill="#8ec9f5"/>
+      <rect x="1250" y="478" width="26" height="12" rx="3" fill="#3d7bd9"/>
+      <rect x="1318" y="474" width="24" height="16" rx="5" fill="#ff4d4d"/>
+      <!-- PIR โดม + HC-SR04 สองตา ยื่นจากผนังหน้า -->
+      <path d="M1214 516 A 18 18 0 0 0 1214 552 Z" fill="#f4f4f4"/>
+      <rect x="1200" y="560" width="16" height="12" rx="3" fill="#cfd6df"/>
+      <rect x="1200" y="578" width="16" height="12" rx="3" fill="#cfd6df"/>
+    </g>
+  </g>
+
+  <g id="seated">
+  <!-- เก้าอี้ -->
+  <g id="chair" class="ink" stroke-width="8">
+    <rect x="715" y="734" width="24" height="96" fill="#5146c9"/>
+    <line x1="620" y1="840" x2="840" y2="840"/>
+    <circle cx="630" cy="862" r="14" fill="#2b2a3f"/>
+    <circle cx="830" cy="862" r="14" fill="#2b2a3f"/>
+    <circle cx="730" cy="862" r="14" fill="#2b2a3f"/>
+    <rect x="585" y="430" width="38" height="296" rx="16" fill="#6c5ce7"/>
+    <rect x="600" y="700" width="270" height="36" rx="14" fill="#6c5ce7"/>
+  </g>
+
+  <!-- Node B บนเบาะ + แผ่น FSR ใต้ก้น -->
+  <g id="nodeB" class="ink" stroke-width="6">
+    <rect x="640" y="692" width="110" height="9" rx="3" fill="#ff9f1c"/>
+  </g>
+  <g id="nodeBbox" class="ink" stroke-width="6">
+    <rect x="612" y="672" width="44" height="28" rx="5" fill="#f3d9a4"/>
+    <rect x="612" y="668" width="44" height="8" rx="3" fill="#8ec9f5"/>
+  </g>
+
+  <!-- คน -->
+  <g id="person" class="ink" fill="none">
+    <!-- ขา -->
+    <path id="leg" d="M735 690 L905 702 L915 868 L960 868" stroke-width="14"/>
+    <!-- ลำตัว -->
+    <line id="torso" x1="735" y1="692" x2="745" y2="500" stroke-width="14"/>
+    <!-- แขน -->
+    <path id="arm" d="M745 512 L842 606 L952 588" stroke-width="12"/>
+    <!-- คอ + หัว + Node A หมุนรอบไหล่ -->
+    <g id="headGroup">
+      <line x1="745" y1="500" x2="764" y2="452" stroke-width="14"/>
+      <!-- สายรัด Node A -->
+      <ellipse cx="756" cy="474" rx="27" ry="9" transform="rotate(-68 756 474)" stroke="#16a3a3" stroke-width="6"/>
+      <g id="nodeA" stroke-width="6">
+        <g transform="rotate(-68 732 470)">
+          <rect x="712" y="456" width="42" height="26" rx="5" fill="#8d99ae"/>
+          <rect x="712" y="452" width="42" height="8" rx="3" fill="#8ec9f5"/>
+        </g>
+        <circle cx="722" cy="448" r="4" fill="#ffd23f" stroke-width="3"/>
+      </g>
+      <circle id="head" cx="790" cy="392" r="62" fill="#fff" stroke-width="10"/>
+      <path d="M760 336 q12 -26 30 -8 q10 -20 26 -2" stroke-width="7"/>
+      <g id="eyes" fill="var(--ink)" stroke="none">
+        <ellipse cx="800" cy="384" rx="9" ry="13"/>
+        <ellipse cx="830" cy="384" rx="9" ry="13"/>
+        <circle cx="803" cy="379" r="3" fill="#fff"/>
+        <circle cx="833" cy="379" r="3" fill="#fff"/>
+      </g>
+      <path id="brows" d="M790 360 l20 -4 M822 356 l20 4" stroke-width="6" opacity="0"/>
+      <path id="mouth" d="M800 420 Q815 436 834 420" stroke-width="7"/>
+    </g>
+  </g>
+  </g>
+
+  <!-- PIR: พัดตรวจจับ -->
+  <path id="pirFan" d="M1200 534 L760 380 A 470 470 0 0 0 760 700 Z" fill="#ffd23f" opacity="0"/>
+  <!-- ระยะ ultrasonic -->
+  <g id="usMeasure" opacity="0">
+    <line x1="772" y1="640" x2="1196" y2="640" stroke="#1d1b2f" stroke-width="5" stroke-dasharray="2 10" stroke-linecap="round"/>
+    <path d="M772 628 v24 M1196 628 v24" stroke="#1d1b2f" stroke-width="5" stroke-linecap="round"/>
+  </g>
+  <g id="usWaves"></g>
+
+  <!-- กล้อง AI: กรวยภาพ + โครงร่าง -->
+  <polygon id="camCone" points="1166,414 760,300 760,720" fill="#b388ff" opacity="0"/>
+  <g id="pose" opacity="0" stroke="#7c4dff" stroke-width="6" stroke-linecap="round" fill="#fff">
+    <polyline points="790,392 757,470 745,505 842,606 952,588" fill="none"/>
+    <line x1="745" y1="505" x2="735" y2="690"/>
+    <line x1="735" y1="690" x2="905" y2="702"/>
+    <circle cx="790" cy="392" r="9"/><circle cx="757" cy="470" r="8"/><circle cx="745" cy="505" r="9"/>
+    <circle cx="842" cy="606" r="8"/><circle cx="952" cy="588" r="8"/><circle cx="735" cy="690" r="9"/><circle cx="905" cy="702" r="8"/>
+  </g>
+
+  <!-- cloud + dashboard (อยู่ขวานอกเฟรมปกติ) -->
+  <g id="cloud" opacity="0">
+    <path d="M1650 300 a55 55 0 0 1 20 -105 a70 70 0 0 1 130 -25 a60 60 0 0 1 95 55 a50 50 0 0 1 -15 75 Z" fill="#fff" stroke="#1d1b2f" stroke-width="8" stroke-linejoin="round"/>
+    <text x="1775" y="268" font-size="40" text-anchor="middle" fill="#1d1b2f">NETPIE</text>
+  </g>
+  <g id="dashboard" opacity="0">
+    <rect x="1660" y="440" width="240" height="180" rx="16" fill="#fff" stroke="#1d1b2f" stroke-width="8"/>
+    <rect x="1660" y="440" width="240" height="40" rx="16" fill="#2b2d42" stroke="#1d1b2f" stroke-width="8"/>
+    <text x="1780" y="470" font-size="24" text-anchor="middle" fill="#fff">dashboard</text>
+    <polyline id="dashLine" points="1680,590 1715,560 1745,575 1775,520 1805,540 1840,500 1880,515" fill="none" stroke="#2ec27e" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- เส้นทางข้อมูล -->
+  <g id="links">
+    <path id="pathA" d="M728 456 C 640 200, 1050 160, 1214 520" fill="none" stroke="#ff5d8f" stroke-width="7" stroke-dasharray="4 16" stroke-linecap="round" opacity="0"/>
+    <path id="pathB" d="M640 690 C 880 860, 1150 800, 1214 590" fill="none" stroke="#2ec27e" stroke-width="7" stroke-dasharray="4 16" stroke-linecap="round" opacity="0"/>
+    <path id="pathAI" d="M1160 448 C 1185 470, 1196 515, 1212 540" fill="none" stroke="#7c4dff" stroke-width="7" stroke-dasharray="4 16" stroke-linecap="round" opacity="0"/>
+    <path id="pathCloud" d="M1310 486 C 1380 300, 1560 220, 1680 250" fill="none" stroke="#e0a100" stroke-width="7" stroke-dasharray="4 16" stroke-linecap="round" opacity="0"/>
+    <path id="pathDash" d="M1780 312 C 1795 360, 1795 400, 1780 436" fill="none" stroke="#e0a100" stroke-width="7" stroke-dasharray="4 16" stroke-linecap="round" opacity="0"/>
+  </g>
+  <g id="dots"></g>
+
+  <!-- ป้าย ESP32 ที่บอร์ดสามตัว (ใช้ในฉาก intro) -->
+  <g id="espBadges"></g>
+</svg>
+
+<!-- ================= UI (ตำแหน่งบนจอ ไม่ขยับตามกล้อง) ================= -->
+<svg id="ui" viewBox="0 0 1920 1080" xmlns="http://www.w3.org/2000/svg">
+  <!-- โลโก้ -->
+  <g id="logo" opacity="0">
+    <text x="1430" y="170" font-size="112" text-anchor="middle" fill="#fff" stroke="var(--ink)" stroke-width="14" paint-order="stroke">ParallaxSense</text>
+    <text x="1430" y="240" font-size="44" text-anchor="middle" fill="var(--ink)">ระบบเตือนท่านั่งหน้าคอมพิวเตอร์</text>
+  </g>
+
+  <!-- ป้ายชื่อฉาก -->
+  <g id="caption" opacity="0">
+    <rect id="capBox" x="70" y="60" width="520" height="104" rx="52" fill="#fff" stroke="var(--ink)" stroke-width="8"/>
+    <text id="capText" x="130" y="132" font-size="58" fill="var(--ink)">Node A · คอ</text>
+  </g>
+
+  <!-- การ์ดเซนเซอร์ (ฉาก Node A) -->
+  <line id="connector" x1="640" y1="560" x2="1190" y2="420" stroke="var(--ink)" stroke-width="6" stroke-dasharray="2 14" stroke-linecap="round" opacity="0"/>
+  <g id="cardMpu" opacity="0">
+    <rect x="1190" y="250" width="640" height="300" rx="34" fill="#fff" stroke="var(--ink)" stroke-width="8"/>
+    <text x="1240" y="330" font-size="56" fill="var(--ink)">MPU6050</text>
+    <text x="1240" y="388" font-size="38" fill="#5b5870">มุมก้ม / เงย ของคอ</text>
+    <!-- เกจมุม -->
+    <g transform="translate(1690 430)">
+      <path d="M0 0 L0 -100" stroke="#c9c6d6" stroke-width="8" stroke-linecap="round"/>
+      <line id="gaugeNeedle" x1="0" y1="0" x2="0" y2="-100" stroke="#ff5d8f" stroke-width="10" stroke-linecap="round"/>
+      <circle r="12" fill="var(--ink)"/>
+    </g>
+    <text id="pitchVal" x="1240" y="500" font-size="64" fill="#ff5d8f">0°</text>
+  </g>
+  <g id="cardBh" opacity="0">
+    <rect x="1190" y="590" width="640" height="260" rx="34" fill="#fff" stroke="var(--ink)" stroke-width="8"/>
+    <text x="1240" y="670" font-size="56" fill="var(--ink)">BH1750</text>
+    <text x="1240" y="728" font-size="38" fill="#5b5870">ความสว่าง</text>
+    <text id="luxVal" x="1240" y="810" font-size="56" fill="#e0a100">0 lux</text>
+    <g id="bulb" transform="translate(1710 720)">
+      <g id="rays" stroke="#ffb703" stroke-width="8" stroke-linecap="round" opacity="0">
+        <line x1="0" y1="-92" x2="0" y2="-118"/><line x1="65" y1="-65" x2="83" y2="-83"/>
+        <line x1="-65" y1="-65" x2="-83" y2="-83"/><line x1="92" y1="0" x2="118" y2="0"/>
+        <line x1="-92" y1="0" x2="-118" y2="0"/>
+      </g>
+      <circle id="bulbGlass" r="58" fill="#fff6c9" stroke="var(--ink)" stroke-width="8"/>
+      <rect x="-26" y="52" width="52" height="30" rx="6" fill="#c9c6d6" stroke="var(--ink)" stroke-width="7"/>
+    </g>
+  </g>
+
+  <!-- ป้ายบนเส้นข้อมูล -->
+  <g id="tagEspnow" opacity="0">
+    <rect x="1360" y="110" width="400" height="84" rx="42" fill="#ff5d8f" stroke="var(--ink)" stroke-width="7"/>
+    <text x="1560" y="168" font-size="46" text-anchor="middle" fill="#fff">ESP-NOW</text>
+  </g>
+  <g id="tagRate" opacity="0">
+    <rect x="1400" y="208" width="320" height="64" rx="32" fill="#fff" stroke="var(--ink)" stroke-width="6"/>
+    <text x="1560" y="252" font-size="36" text-anchor="middle" fill="var(--ink)">5 ครั้ง / วินาที</text>
+  </g>
+
+  <!-- เครื่องหมายถูก -->
+  <g id="check" opacity="0" transform="translate(1010 330)">
+    <circle r="70" fill="#2ec27e" stroke="var(--ink)" stroke-width="8"/>
+    <path d="M-32 2 L-8 28 L36 -26" fill="none" stroke="#fff" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- ×3 -->
+  <g id="times3" opacity="0">
+    <rect x="1460" y="760" width="360" height="120" rx="60" fill="#fff" stroke="var(--ink)" stroke-width="8"/>
+    <text x="1640" y="842" font-size="64" text-anchor="middle" fill="var(--ink)">ESP32 × 3</text>
+  </g>
+
+  <!-- ฉาก Node B -->
+  <g id="cardChair" opacity="0">
+    <rect x="1180" y="70" width="660" height="250" rx="34" fill="#fff" stroke="var(--ink)" stroke-width="8"/>
+    <text x="1230" y="150" font-size="56" fill="var(--ink)">MPU6050</text>
+    <text x="1230" y="208" font-size="38" fill="#5b5870">เก้าอี้เอน / โยก</text>
+    <text id="chairVal" x="1230" y="285" font-size="56" fill="#2ec27e">0°</text>
+  </g>
+  <g id="cardFsr" opacity="0">
+    <rect x="1180" y="350" width="660" height="660" rx="34" fill="#fff" stroke="var(--ink)" stroke-width="8"/>
+    <text x="1230" y="430" font-size="56" fill="var(--ink)">FSR × 2</text>
+    <text x="1230" y="484" font-size="36" fill="#5b5870">มองจากด้านบน: ใต้ก้นซ้าย / ขวา</text>
+    <rect x="1260" y="520" width="500" height="300" rx="40" fill="#6c5ce7" stroke="var(--ink)" stroke-width="8"/>
+    <rect id="padL" x="1310" y="590" width="160" height="160" rx="14" fill="#ff9f1c" stroke="var(--ink)" stroke-width="6"/>
+    <rect id="padR" x="1550" y="590" width="160" height="160" rx="14" fill="#ff9f1c" stroke="var(--ink)" stroke-width="6"/>
+    <g id="butt" opacity=".55">
+      <ellipse cx="1390" cy="670" rx="95" ry="80" fill="#ff7aa2"/>
+      <ellipse cx="1630" cy="670" rx="95" ry="80" fill="#ff7aa2"/>
+    </g>
+    <text x="1390" y="880" font-size="40" text-anchor="middle" fill="var(--ink)">ซ้าย</text>
+    <text x="1630" y="880" font-size="40" text-anchor="middle" fill="var(--ink)">ขวา</text>
+    <rect x="1290" y="905" width="200" height="34" rx="17" fill="#eee" stroke="var(--ink)" stroke-width="5"/>
+    <rect x="1530" y="905" width="200" height="34" rx="17" fill="#eee" stroke="var(--ink)" stroke-width="5"/>
+    <rect id="barL" x="1290" y="905" width="100" height="34" rx="17" fill="#ff9f1c" stroke="var(--ink)" stroke-width="5"/>
+    <rect id="barR" x="1530" y="905" width="100" height="34" rx="17" fill="#ff9f1c" stroke="var(--ink)" stroke-width="5"/>
+    <text id="valL" x="1390" y="985" font-size="36" text-anchor="middle" fill="var(--ink)">50%</text>
+    <text id="valR" x="1630" y="985" font-size="36" text-anchor="middle" fill="var(--ink)">50%</text>
+  </g>
+  <g id="pills"></g>
+
+  <!-- ฉาก alert -->
+  <g id="counter" opacity="0" transform="translate(900 170)">
+    <circle r="92" fill="#fff" stroke="var(--ink)" stroke-width="8"/>
+    <circle id="counterRing" r="92" fill="none" stroke="#ff5d8f" stroke-width="14" transform="rotate(-90)"/>
+    <text id="counterNum" y="26" font-size="84" text-anchor="middle" fill="var(--ink)">0</text>
+    <text y="140" font-size="34" text-anchor="middle" fill="var(--ink)" stroke="#fff" stroke-width="8" paint-order="stroke">วินาที</text>
+  </g>
+  <g id="discord" opacity="0">
+    <rect x="1250" y="640" width="640" height="300" rx="26" fill="#fff" stroke="var(--ink)" stroke-width="8"/>
+    <path d="M1250 690 a26 26 0 0 1 26 -50 h588 a26 26 0 0 1 26 26 v40 h-640 Z" fill="#5865f2" stroke="var(--ink)" stroke-width="8"/>
+    <text x="1290" y="694" font-size="36" fill="#fff">Discord</text>
+    <circle cx="1310" cy="770" r="30" fill="#ffd23f" stroke="var(--ink)" stroke-width="6"/>
+    <text x="1360" y="784" font-size="38" fill="var(--ink)">ParallaxSense</text>
+    <path d="M1286 850 l22 -38 l22 38 Z" fill="#ffb703" stroke="var(--ink)" stroke-width="5" stroke-linejoin="round"/>
+    <text x="1308" y="845" font-size="22" text-anchor="middle" fill="var(--ink)">!</text>
+    <text x="1346" y="848" font-size="32" fill="var(--ink)">นั่งผิดท่านานเกิน 5 วินาที</text>
+    <text x="1290" y="904" font-size="32" fill="#5b5870">ธงเตือนขึ้นแล้ว — ก้ม/เงย 28° (เกิน 25°)</text>
+  </g>
+</svg>
+</div>
+
+<div id="controls">
+  <button id="play">▶ เล่น</button>
+  <input id="scrub" type="range" min="0" max="1000" value="0">
+  <span id="clock">0.0 s</span>
+</div>
+<audio id="audio" src="audio/full.mp3" preload="auto"></audio>
+
+<script src="node_modules/gsap/dist/gsap.min.js"></script>
+<script src="node_modules/gsap/dist/MotionPathPlugin.min.js"></script>
+<script src="node_modules/gsap/dist/MorphSVGPlugin.min.js"></script>
+<script src="node_modules/gsap/dist/DrawSVGPlugin.min.js"></script>
+<script src="timeline.js"></script>
+<script>
+gsap.registerPlugin(MotionPathPlugin, MorphSVGPlugin, DrawSVGPlugin);
+const $ = s => document.querySelector(s);
+const NS = "http://www.w3.org/2000/svg";
+const T = window.TIMELINE;
+const S = Object.fromEntries(T.scenes.map(s => [s.id, s]));
+const at = (id, cue) => S[id].start + (cue ? S[id].cues[cue] : 0);
+const end = id => S[id].start + S[id].duration;
+
+window.END = end("alert") + 1.2;
+
+const WIDE = "330 210 1320 742.5";
+const NECK = "545 278 640 360";          // คอไปอยู่ราว x=570,y=576 บนจอ
+const SEAT = "560 480 640 360";
+const GW = "690 240 860 483.75";
+const AICAM = "620 260 760 427.5";
+const FLOW = "330 60 1640 922.5";
+const ALERT = "330 160 1500 843.75";
+const MOUTH_FROWN = "M800 430 Q815 414 834 430";
+const MOUTH_SMILE = "M800 420 Q815 436 834 420";
+const MOUTH_BIG = "M798 414 Q816 446 838 414 Z";
+const MOUTH_O = "M808 424 Q816 414 824 424 Q816 434 808 424 Z";
+
+const tl = gsap.timeline({ paused: true, defaults: { ease: "power2.out" } });
+
+function blink(t) {
+  tl.to("#eyes", { scaleY: 0.1, svgOrigin: "815 384", duration: 0.07, ease: "none" }, t)
+    .to("#eyes", { scaleY: 1, svgOrigin: "815 384", duration: 0.09, ease: "none" }, t + 0.07);
+}
+function whip(t, viewBox, dur = 0.55) {
+  tl.to("#world", { attr: { viewBox }, duration: dur, ease: "power3.inOut" }, t)
+    .to("#world", { filter: "blur(10px)", duration: dur / 2, ease: "power1.in" }, t)
+    .to("#world", { filter: "blur(0px)", duration: dur / 2, ease: "power1.out" }, t + dur / 2);
+}
+function pop(sel, t, from = 0.2) {
+  tl.fromTo(sel, { opacity: 0, scale: from, transformOrigin: "50% 50%" },
+               { opacity: 1, scale: 1, duration: 0.5, ease: "back.out(2.2)" }, t);
+}
+function caption(text, t) {
+  tl.call(() => {
+    const el = $("#capText");
+    el.textContent = text;
+    $("#capBox").setAttribute("width", el.getComputedTextLength() + 120);
+  }, null, t);
+  pop("#caption", t, 0.4);
+}
+function pulse(cx, cy, t, color = "#ff5d8f", n = 3) {
+  for (let i = 0; i < n; i++) {
+    const c = document.createElementNS(NS, "circle");
+    c.setAttribute("cx", cx); c.setAttribute("cy", cy); c.setAttribute("r", 10);
+    c.setAttribute("fill", "none"); c.setAttribute("stroke", color); c.setAttribute("stroke-width", 6);
+    c.setAttribute("opacity", 0);
+    $("#dots").appendChild(c);
+    tl.fromTo(c, { attr: { r: 10 }, opacity: 0.95 }, { attr: { r: 70 }, opacity: 0, duration: 0.9, ease: "power1.out", immediateRender: false }, t + i * 0.35);
+  }
+}
+function stream(pathSel, t0, t1, color, every = 0.2, travel = 1.1) {
+  for (let t = t0; t + travel <= t1; t += every) {   // จุดสุดท้ายต้องถึงปลายทางก่อน t1
+    const c = document.createElementNS(NS, "circle");
+    c.setAttribute("r", 13); c.setAttribute("fill", color);
+    c.setAttribute("stroke", "#1d1b2f"); c.setAttribute("stroke-width", 4); c.setAttribute("opacity", 0);
+    $("#dots").appendChild(c);
+    tl.set(c, { opacity: 1 }, t)
+      .to(c, { motionPath: { path: pathSel, align: pathSel, alignOrigin: [0.5, 0.5] }, duration: travel, ease: "none" }, t)
+      .set(c, { opacity: 0 }, t + travel);
+  }
+}
+
+// ---------- สถานะเริ่มต้น ----------
+gsap.set("#flag", { rotation: 80, svgOrigin: "1262 486" });   // ธงลง
+
+// ===================== ฉาก 1: intro =====================
+{
+  const s = at("intro");
+  const parts = ["#window", "#clock", "#desk", "#chair", "#laptop", "#gateway", "#nodeB", "#nodeBbox"];
+  parts.forEach((p, i) => tl.from(p, { opacity: 0, y: 60, duration: 0.5, ease: "back.out(1.8)" }, s + 0.05 + i * 0.07));
+  tl.from("#person path, #person line, #person circle, #person ellipse", { drawSVG: "0%", duration: 0.8, stagger: 0.04, ease: "power1.inOut" }, s + 0.35);
+  tl.from("#head", { fillOpacity: 0, duration: 0.3 }, s + 0.9);
+  tl.from("#eyes, #nodeA", { opacity: 0, duration: 0.3 }, s + 1.0);
+
+  // โลโก้
+  pop("#logo", at("intro", "logo") - 0.1, 0.5);
+  blink(s + 2.2);
+  // ESP32 สามตัว
+  const boards = [[732, 455, "Node A"], [634, 680, "Node B"], [1289, 540, "Gateway"]];
+  const tE = at("intro", "esp32");
+  tl.to("#logo", { opacity: 0, y: -60, duration: 0.4 }, tE - 0.2);
+  boards.forEach(([x, y, label], i) => {
+    const g = document.createElementNS(NS, "g");
+    g.innerHTML = `
+      <line x1="${x}" y1="${y}" x2="${x}" y2="${y - 120}" stroke="#1d1b2f" stroke-width="5" stroke-dasharray="2 10" stroke-linecap="round"/>
+      <g transform="translate(${x} ${y - 160})">
+        <rect x="-86" y="-40" width="172" height="80" rx="16" fill="#1f8a5b" stroke="#1d1b2f" stroke-width="6"/>
+        <rect x="-30" y="-24" width="60" height="48" rx="6" fill="#c0c6cf" stroke="#1d1b2f" stroke-width="4"/>
+        <text x="0" y="74" font-size="34" text-anchor="middle" fill="#1d1b2f" stroke="#fff" stroke-width="8" paint-order="stroke">${label}</text>
+      </g>`;
+    g.setAttribute("opacity", 0);
+    $("#espBadges").appendChild(g);
+    pop(g, tE + i * 0.25, 0.3);
+    pulse(x, y, tE + i * 0.25, "#1f8a5b", 2);
+    tl.to(g, { opacity: 0, duration: 0.3 }, at("intro", "check") + 0.4);
+  });
+  pop("#times3", at("intro", "three"));
+  tl.to("#times3", { opacity: 0, duration: 0.3 }, at("intro", "check") + 0.4);
+  // นั่งถูกท่า → ยิ้มกว้าง
+  tl.to("#mouth", { morphSVG: MOUTH_BIG, fill: "#ff7aa2", duration: 0.3 }, at("intro", "check"));
+  pop("#check", at("intro", "check") + 0.05);
+  tl.to("#check", { opacity: 0, duration: 0.3 }, end("intro") - 0.3);
+  tl.to("#mouth", { morphSVG: MOUTH_SMILE, fill: "rgba(0,0,0,0)", duration: 0.3 }, end("intro") - 0.2);
+}
+
+// ===================== ฉาก 2: Node A =====================
+{
+  const s = at("node_a");
+  whip(s, NECK);
+  caption("Node A · คอ", s + 0.35);
+
+  // Node A ที่หลังคอ
+  const tN = at("node_a", "neck");
+  pulse(732, 458, tN, "#ff5d8f", 3);
+  tl.fromTo("#nodeA", { scale: 1 }, { scale: 1.35, svgOrigin: "732 462", duration: 0.25, yoyo: true, repeat: 3, ease: "sine.inOut" }, tN);
+
+  // MPU6050
+  const tM = at("node_a", "mpu");
+  tl.fromTo("#connector", { opacity: 0, drawSVG: "0%" }, { opacity: 1, drawSVG: "100%", duration: 0.4 }, tM - 0.15);
+  tl.fromTo("#cardMpu", { opacity: 0, x: 200 }, { opacity: 1, x: 0, duration: 0.45, ease: "back.out(1.6)" }, tM);
+
+  // ก้ม/เงย: หัวหมุน + เข็มเกจ + ตัวเลข
+  const tT = at("node_a", "tilt");
+  const pitch = { v: 0 };
+  const showPitch = () => { $("#pitchVal").textContent = Math.round(pitch.v) + "°"; };
+  tl.to("#headGroup", { rotation: 22, svgOrigin: "745 500", duration: 0.7, ease: "sine.inOut" }, tT)
+    .to("#gaugeNeedle", { rotation: 22, svgOrigin: "0 0", duration: 0.7, ease: "sine.inOut" }, tT)
+    .to(pitch, { v: 22, duration: 0.7, ease: "sine.inOut", onUpdate: showPitch }, tT)
+    .to("#mouth", { morphSVG: MOUTH_O, duration: 0.25 }, tT + 0.3)
+    .to("#headGroup", { rotation: -8, svgOrigin: "745 500", duration: 0.8, ease: "sine.inOut" }, tT + 0.9)
+    .to("#gaugeNeedle", { rotation: -8, svgOrigin: "0 0", duration: 0.8, ease: "sine.inOut" }, tT + 0.9)
+    .to(pitch, { v: -8, duration: 0.8, ease: "sine.inOut", onUpdate: showPitch }, tT + 0.9)
+    .to("#headGroup", { rotation: 0, svgOrigin: "745 500", duration: 0.5, ease: "sine.inOut" }, tT + 1.8)
+    .to("#gaugeNeedle", { rotation: 0, svgOrigin: "0 0", duration: 0.5, ease: "sine.inOut" }, tT + 1.8)
+    .to(pitch, { v: 0, duration: 0.5, ease: "sine.inOut", onUpdate: showPitch }, tT + 1.8)
+    .to("#mouth", { morphSVG: MOUTH_SMILE, duration: 0.25 }, tT + 1.9);
+
+  // BH1750
+  const tB = at("node_a", "bh");
+  const lux = { v: 0 };
+  tl.fromTo("#cardBh", { opacity: 0, x: 200 }, { opacity: 1, x: 0, duration: 0.45, ease: "back.out(1.6)" }, tB)
+    .to("#rays", { opacity: 1, duration: 0.3 }, tB + 0.35)
+    .to("#bulbGlass", { attr: { fill: "#ffe066" }, duration: 0.3 }, tB + 0.35)
+    .fromTo("#rays", { rotation: -6, svgOrigin: "0 0" }, { rotation: 6, svgOrigin: "0 0", duration: 0.4, repeat: 3, yoyo: true, ease: "sine.inOut" }, tB + 0.35)
+    .to(lux, { v: 320, duration: 1.0, onUpdate: () => { $("#luxVal").textContent = Math.round(lux.v) + " lux"; } }, tB + 0.35);
+  blink(tB + 0.9);
+
+  // ถอยกล้อง ส่งข้อมูล
+  const tS = at("node_a", "send");
+  tl.to("#cardMpu, #cardBh, #connector", { opacity: 0, x: 120, duration: 0.35, ease: "power2.in" }, tS - 0.2);
+  tl.to("#caption", { opacity: 0, duration: 0.3 }, tS - 0.2);
+  whip(tS, WIDE, 0.8);
+  const tP = at("node_a", "espnow");
+  tl.to("#pathA", { opacity: 1, duration: 0.01 }, tS + 0.5)
+    .fromTo("#pathA", { drawSVG: "0%" }, { drawSVG: "100%", duration: 0.6, ease: "power1.inOut" }, tS + 0.5);
+  pop("#tagEspnow", tP);
+  pop("#tagRate", at("node_a", "five"));
+  stream("#pathA", tS + 1.0, end("node_a") - 1.0, "#ff5d8f", 0.2, 1.1);
+  tl.to("#tagEspnow, #tagRate, #pathA", { opacity: 0, duration: 0.3 }, end("node_a") - 0.2);
+  tl.to("#gateway", { scale: 1.06, svgOrigin: "1289 600", duration: 0.12, yoyo: true, repeat: 9, ease: "sine.inOut" }, tS + 2.1);
+  blink(tS + 1.6);
+}
+
+// ---------- ตัวช่วยฉาก 3-7 ----------
+function pill(cx, cy, text, fill = "#fff", color = "#1d1b2f", size = 40) {
+  const g = document.createElementNS(NS, "g");
+  const r = document.createElementNS(NS, "rect");
+  const tx = document.createElementNS(NS, "text");
+  tx.setAttribute("x", cx); tx.setAttribute("y", cy + size * 0.36);
+  tx.setAttribute("font-size", size); tx.setAttribute("text-anchor", "middle"); tx.setAttribute("fill", color);
+  tx.textContent = text;
+  g.appendChild(r); g.appendChild(tx); g.setAttribute("opacity", 0);
+  $("#pills").appendChild(g);
+  const w = tx.getComputedTextLength() + size * 1.4, h = size * 1.75;
+  Object.entries({ x: cx - w / 2, y: cy - h / 2, width: w, height: h, rx: h / 2, fill, stroke: "#1d1b2f", "stroke-width": 7 })
+    .forEach(([k, v]) => r.setAttribute(k, v));
+  return g;
+}
+function slideIn(sel, t) {
+  tl.fromTo(sel, { opacity: 0, x: 200 }, { opacity: 1, x: 0, duration: 0.45, ease: "back.out(1.6)", immediateRender: false }, t);
+}
+
+// ===================== ฉาก 3: Node B =====================
+{
+  const s = at("node_b");
+  whip(s, SEAT);
+  caption("Node B · เก้าอี้", s + 0.35);
+  pulse(634, 684, s + 0.7, "#2ec27e", 3);
+  tl.fromTo("#nodeBbox", { scale: 1 }, { scale: 1.3, svgOrigin: "634 684", duration: 0.25, yoyo: true, repeat: 3, ease: "sine.inOut", immediateRender: false }, s + 0.7);
+
+  // MPU6050: เก้าอี้โยก
+  const tM = at("node_b", "mpu");
+  slideIn("#cardChair", tM);
+  const ang = { v: 0 };
+  const showA = () => { $("#chairVal").textContent = Math.abs(Math.round(ang.v)) + "°"; };
+  [[-6, 0.5], [6, 0.8], [-4, 0.7], [0, 0.5]].reduce((t, [a, d]) => {
+    tl.to("#seated", { rotation: a, svgOrigin: "730 862", duration: d, ease: "sine.inOut" }, t)
+      .to(ang, { v: a, duration: d, ease: "sine.inOut", onUpdate: showA }, t);
+    return t + d;
+  }, tM + 0.4);
+
+  // FSR ใต้ก้นซ้าย/ขวา
+  const tF = at("node_b", "fsr");
+  slideIn("#cardFsr", tF);
+  tl.fromTo("#nodeB rect", { attr: { fill: "#ff9f1c" } }, { attr: { fill: "#ffd23f" }, duration: 0.2, yoyo: true, repeat: 5, immediateRender: false }, tF);
+  const bal = { l: 50 };
+  const showBal = () => {
+    const l = Math.round(bal.l), r = 100 - l;
+    $("#valL").textContent = l + "%"; $("#valR").textContent = r + "%";
+    $("#barL").setAttribute("width", Math.max(34, 2 * l)); $("#barR").setAttribute("width", Math.max(34, 2 * r));
+  };
+  const tL = at("node_b", "lean");
+  tl.to("#butt", { x: -70, duration: 0.6, ease: "sine.inOut" }, tL - 0.6)
+    .to(bal, { l: 78, duration: 0.6, ease: "sine.inOut", onUpdate: showBal }, tL - 0.6)
+    .to("#padL", { attr: { fill: "#ff5d3a" }, duration: 0.3 }, tL - 0.3)
+    .to("#butt", { x: 0, duration: 0.7, ease: "sine.inOut" }, tL + 1.4)
+    .to(bal, { l: 50, duration: 0.7, ease: "sine.inOut", onUpdate: showBal }, tL + 1.4)
+    .to("#padL", { attr: { fill: "#ff9f1c" }, duration: 0.3 }, tL + 1.6);
+  blink(tF + 1.2);
+
+  const out = end("node_b") - 0.35;
+  tl.to("#cardChair, #cardFsr", { opacity: 0, x: 120, duration: 0.3, ease: "power2.in" }, out)
+    .to("#caption", { opacity: 0, duration: 0.3 }, out);
+}
+
+// ===================== ฉาก 4: Gateway =====================
+{
+  const s = at("gateway");
+  whip(s, GW);
+  caption("Gateway", s + 0.35);
+  pulse(1289, 550, s + 0.8, "#ffd23f", 2);
+
+  // ultrasonic: คลื่นไปกระทบตัวแล้วสะท้อนกลับ
+  const tU = at("gateway", "us");
+  for (let i = 0; i < 4; i++) {
+    const w = document.createElementNS(NS, "path");
+    w.setAttribute("d", "M0 -26 Q -16 0 0 26");
+    w.setAttribute("fill", "none"); w.setAttribute("stroke", "#0096c7");
+    w.setAttribute("stroke-width", 7); w.setAttribute("stroke-linecap", "round"); w.setAttribute("opacity", 0);
+    $("#usWaves").appendChild(w);
+    const t = tU - 0.3 + i * 0.35;
+    tl.set(w, { x: 1196, y: 575, opacity: 1, scaleX: 1, transformOrigin: "100% 50%" }, t)
+      .to(w, { x: 812, duration: 0.7, ease: "none" }, t)
+      .set(w, { scaleX: -1 }, t + 0.7)
+      .to(w, { x: 1196, duration: 0.7, ease: "none" }, t + 0.7)
+      .set(w, { opacity: 0 }, t + 1.4);
+  }
+  const usTag = pill(560, 920, "ultrasonic · ระยะ 62 cm", "#6ee7ff");
+  tl.fromTo("#usMeasure", { opacity: 0 }, { opacity: 1, duration: 0.3, immediateRender: false }, tU + 1.0);
+  pop(usTag, tU + 1.0);
+
+  // PIR
+  const tP = at("gateway", "pir");
+  const pirTag = pill(960, 110, "PIR · มีคนนั่งอยู่", "#ffd23f");
+  tl.fromTo("#pirFan", { opacity: 0 }, { opacity: 0.35, duration: 0.3, yoyo: true, repeat: 3, immediateRender: false }, tP - 0.1)
+    .to("#pirFan", { opacity: 0.22, duration: 0.3 }, tP + 1.1);
+  pop(pirTag, tP + 0.1);
+
+  // ธง (servo)
+  const tF = at("gateway", "flag");
+  const flagTag = pill(1640, 210, "ธง · servo", "#fff");
+  tl.to("#flag", { rotation: 0, svgOrigin: "1262 486", duration: 0.6, ease: "back.out(2)" }, tF)
+    .to("#flag", { rotation: 80, svgOrigin: "1262 486", duration: 0.5, ease: "power2.in" }, tF + 1.3);
+  pop(flagTag, tF + 0.2);
+
+  // ปุ่มหยุด
+  const tS = at("gateway", "stop");
+  const stopTag = pill(1640, 430, "ปุ่มหยุดฉุกเฉิน", "#ff4d4d", "#fff");
+  pulse(1330, 478, tS, "#ff4d4d", 3);
+  pop(stopTag, tS + 0.1);
+  blink(tS + 0.6);
+
+  const out = end("gateway") - 0.35;
+  tl.to([usTag, pirTag, flagTag, stopTag, "#usMeasure", "#pirFan", "#caption"], { opacity: 0, duration: 0.3 }, out);
+}
+
+// ===================== ฉาก 5: AI กล้อง =====================
+{
+  const s = at("ai");
+  whip(s, AICAM);
+  caption("AI กล้อง", s + 0.35);
+  const tC = at("ai", "cam");
+  tl.fromTo("#camCone", { opacity: 0 }, { opacity: 0.25, duration: 0.4, immediateRender: false }, tC - 0.2)
+    .fromTo("#webcam", { attr: { fill: "#1d1b2f" } }, { attr: { fill: "#ff4d4d" }, duration: 0.2, yoyo: true, repeat: 5, immediateRender: false }, tC - 0.2)
+    .to("#pose", { opacity: 1, duration: 0.3 }, tC + 0.3)
+    .fromTo("#pose polyline, #pose line", { drawSVG: "0%" }, { drawSVG: "100%", duration: 0.6, stagger: 0.1, immediateRender: false }, tC + 0.3)
+    .fromTo("#pose circle", { scale: 0, transformOrigin: "50% 50%" }, { scale: 1, transformOrigin: "50% 50%", duration: 0.3, stagger: 0.05, ease: "back.out(3)", immediateRender: false }, tC + 0.3);
+  const aiTag = pill(1500, 150, "AI · ท่านั่งดี", "#7c4dff", "#fff");
+  pop(aiTag, tC + 0.9);
+
+  const tB = at("ai", "back");
+  const udpTag = pill(1700, 520, "UDP → Gateway", "#fff");
+  tl.to("#pathAI", { opacity: 1, duration: 0.2 }, tB - 0.2);
+  stream("#pathAI", tB, end("ai") - 0.6, "#7c4dff", 0.33, 0.6);
+  pop(udpTag, tB + 0.2);
+
+  const tV = at("ai", "private");
+  const priv = pill(960, 960, "ภาพไม่ออกจากเครื่อง · ส่งแค่ตัวเลข", "#2b2d42", "#fff");
+  pop(priv, tV);
+  blink(tV + 0.8);
+
+  const out = end("ai") - 0.35;
+  tl.to([aiTag, udpTag, priv, "#camCone", "#pose", "#caption"], { opacity: 0, duration: 0.3 }, out);
+}
+
+// ===================== ฉาก 6: ข้อมูลไหลทั้งระบบ =====================
+{
+  const s = at("flow");
+  whip(s, FLOW, 0.7);
+  caption("ESP-NOW · MQTT", s + 0.35);
+  tl.to("#pathA, #pathB, #pathAI", { opacity: 1, duration: 0.3 }, s + 0.3);
+  stream("#pathA", s + 0.4, end("flow") - 0.5, "#ff5d8f", 0.2, 1.1);
+  stream("#pathB", s + 0.5, end("flow") - 0.5, "#2ec27e", 0.2, 1.1);
+  stream("#pathAI", s + 0.6, end("flow") - 0.5, "#7c4dff", 1.0, 0.6);
+
+  const tM = at("flow", "merge");
+  pulse(1289, 545, tM, "#ffd23f", 3);
+  tl.to("#gateway", { scale: 1.08, svgOrigin: "1289 600", duration: 0.15, yoyo: true, repeat: 5, ease: "sine.inOut" }, tM);
+
+  const tN = at("flow", "netpie");
+  pop("#cloud", tN - 0.3, 0.3);
+  tl.set("#pathCloud", { opacity: 1 }, tN)
+    .fromTo("#pathCloud", { drawSVG: "0%" }, { drawSVG: "100%", duration: 0.5, immediateRender: false }, tN);
+  stream("#pathCloud", tN + 0.3, end("flow") - 0.5, "#ffd23f", 1.0, 0.9);
+  const mq = pill(1250, 120, "MQTT · ทุก 1 วินาที", "#ffd23f");
+  pop(mq, tN + 0.2);
+
+  const tD = at("flow", "dash");
+  pop("#dashboard", tD - 0.3, 0.3);
+  tl.set("#pathDash", { opacity: 1 }, tD)
+    .fromTo("#pathDash", { drawSVG: "0%" }, { drawSVG: "100%", duration: 0.4, immediateRender: false }, tD)
+    .fromTo("#dashLine", { drawSVG: "0%" }, { drawSVG: "100%", duration: 1.2, ease: "none", immediateRender: false }, tD + 0.2);
+  stream("#pathDash", tD + 0.3, end("flow") - 0.5, "#ffd23f", 1.0, 0.5);
+
+  const out = end("flow") - 0.35;
+  tl.to([mq, "#caption", "#pathA", "#pathB", "#pathAI", "#pathCloud", "#pathDash", "#cloud", "#dashboard"], { opacity: 0, duration: 0.3 }, out);
+}
+
+// ===================== ฉาก 7: นั่งผิดท่า → ธงขึ้น =====================
+{
+  const s = at("alert");
+  whip(s, ALERT, 0.6);
+  caption("5 วินาที → ธงขึ้น", s + 0.35);
+  const tF = at("alert", "flag");
+
+  // ก้มคอ
+  tl.to("#headGroup", { rotation: 28, svgOrigin: "745 500", duration: 0.8, ease: "sine.inOut" }, s + 0.4)
+    .to("#mouth", { morphSVG: MOUTH_FROWN, duration: 0.3 }, s + 0.7)
+    .to("#brows", { opacity: 1, duration: 0.3 }, s + 0.7);
+  const pitchTag = pill(400, 440, "ก้ม 28°", "#ff5d8f", "#fff");
+  pop(pitchTag, s + 1.0);
+  pulse(753, 457, s + 1.0, "#ff5d8f", 2);
+
+  // นับ 1-5
+  pop("#counter", s + 0.5, 0.5);
+  const c0 = s + 0.6, span = tF - 0.1 - c0;
+  const ringLen = 2 * Math.PI * 92;
+  gsap.set("#counterRing", { attr: { "stroke-dasharray": ringLen, "stroke-dashoffset": ringLen } });
+  const cnt = { v: 0 };
+  tl.to(cnt, { v: 5, duration: span, ease: "none", onUpdate: () => { $("#counterNum").textContent = Math.min(5, Math.floor(cnt.v + 0.001)); } }, c0)
+    .fromTo("#counterRing", { attr: { "stroke-dashoffset": ringLen } }, { attr: { "stroke-dashoffset": 0 }, duration: span, ease: "none", immediateRender: false }, c0);
+
+  // ธงขึ้น
+  tl.to("#flag", { rotation: 0, svgOrigin: "1262 486", duration: 0.6, ease: "back.out(2.2)" }, tF)
+    .to("#flag", { rotation: -6, svgOrigin: "1262 486", duration: 0.18, yoyo: true, repeat: 5, ease: "sine.inOut" }, tF + 0.6);
+  pulse(1262, 410, tF + 0.1, "#ffd23f", 3);
+
+  // Discord
+  const tD = at("alert", "discord");
+  tl.fromTo("#discord", { opacity: 0, x: 300 }, { opacity: 1, x: 0, duration: 0.5, ease: "back.out(1.6)", immediateRender: false }, tD - 0.2);
+
+  // กลับมานั่งตรง → ธงลงทันที
+  const tS = at("alert", "straight");
+  tl.to("#headGroup", { rotation: 0, svgOrigin: "745 500", duration: 0.6, ease: "sine.inOut" }, tS)
+    .to("#mouth", { morphSVG: MOUTH_SMILE, duration: 0.3 }, tS + 0.3)
+    .to("#brows", { opacity: 0, duration: 0.3 }, tS + 0.3)
+    .to([pitchTag, "#counter"], { opacity: 0, duration: 0.3 }, tS);
+  tl.to("#flag", { rotation: 80, svgOrigin: "1262 486", duration: 0.5, ease: "power2.in" }, at("alert", "down"));
+
+  // ปิดท้าย
+  const e = end("alert");
+  tl.to(["#discord", "#caption"], { opacity: 0, duration: 0.3 }, e - 0.6);
+  tl.fromTo("#logo", { opacity: 0, y: -30 }, { opacity: 1, y: 0, duration: 0.5, ease: "back.out(2)", immediateRender: false }, e - 0.3);
+  pop("#check", e - 0.1);
+  tl.to("#mouth", { morphSVG: MOUTH_BIG, fill: "#ff7aa2", duration: 0.3 }, e);
+  blink(e + 0.5);
+}
+
+tl.set({}, {}, window.END);
+
+// ---------- API สำหรับ render.mjs ----------
+window.seek = t => { tl.seek(t, false); };
+window.ready = true;
+
+// ---------- preview ----------
+const params = new URLSearchParams(location.search);
+if (params.has("render")) {
+  document.body.classList.add("render");
+} else {
+  const fit = () => { const k = Math.min(innerWidth / 1920, (innerHeight - 56) / 1080); $("#stage").style.transform = `scale(${k})`; };
+  addEventListener("resize", fit); fit();
+  const audio = $("#audio"), scrub = $("#scrub"), clock = $("#clock"), btn = $("#play");
+  let playing = false;
+  const sync = () => {
+    const t = audio.currentTime;
+    tl.seek(t, false);
+    clock.textContent = t.toFixed(1) + " s / " + window.END.toFixed(1) + " s";
+    scrub.value = Math.round(1000 * t / window.END);
+    if (t >= window.END) { audio.pause(); playing = false; btn.textContent = "▶ เล่น"; }
+    if (playing) requestAnimationFrame(sync);
+  };
+  btn.onclick = () => {
+    playing = !playing;
+    if (playing) { if (audio.currentTime >= window.END) audio.currentTime = 0; audio.play(); btn.textContent = "❚❚ หยุด"; sync(); }
+    else { audio.pause(); btn.textContent = "▶ เล่น"; }
+  };
+  scrub.oninput = () => { audio.currentTime = window.END * scrub.value / 1000; sync(); };
+  tl.seek(0);
+}
+</script>
+</body>
+</html>

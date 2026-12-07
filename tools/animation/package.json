@@ -1,0 +1,12 @@
+{
+  "name": "parallaxsense-animation",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "render": "node render.mjs"
+  },
+  "dependencies": {
+    "gsap": "^3.15.1",
+    "playwright": "^1.65.2"
+  }
+}

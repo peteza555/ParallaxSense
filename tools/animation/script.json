@@ -1,0 +1,50 @@
+{
+  "voice": "th-TH-NiwatNeural",
+  "rate": "+0%",
+  "lead": 0.35,
+  "tail": 0.7,
+  "scenes": [
+    {
+      "id": "intro",
+      "text": "นี่คือ ParallaxSense ระบบเตือนท่านั่งหน้าคอมพิวเตอร์ ใช้บอร์ด ESP32 สามตัว ช่วยกันดูว่าเรานั่งถูกท่าหรือไม่",
+      "caption": "ParallaxSense",
+      "cues": { "logo": "ParallaxSense", "esp32": "ESP32", "three": "สามตัว", "check": "ถูกท่า" }
+    },
+    {
+      "id": "node_a",
+      "text": "Node A รัดไว้ที่หลังคอ ข้างในมีเซนเซอร์ MPU6050 วัดมุมก้มเงยของคอ และ BH1750 วัดความสว่าง แล้วส่งข้อมูลไปที่ Gateway ผ่าน ESP-NOW วินาทีละห้าครั้ง",
+      "caption": "Node A · คอ",
+      "cues": { "neck": "หลังคอ", "mpu": "MPU6050", "tilt": "ก้มเงย", "bh": "BH1750", "send": "ส่งข้อมูล", "espnow": "ESP-NOW", "five": "ห้าครั้ง" }
+    },
+    {
+      "id": "node_b",
+      "text": "Node B อยู่บนเบาะเก้าอี้ MPU6050 วัดว่าเก้าอี้เอนหรือโยก ส่วนแผ่น FSR สองแผ่นใต้ก้นซ้ายและขวา วัดแรงกด เพื่อดูว่านั่งเอียงข้างใดข้างหนึ่งหรือไม่",
+      "caption": "Node B · เก้าอี้",
+      "cues": { "mpu": "MPU6050", "fsr": "FSR", "lean": "เอียง" }
+    },
+    {
+      "id": "gateway",
+      "text": "Gateway วางข้างจอ หันหน้าหาผู้ใช้ ใช้ ultrasonic วัดระยะจากจอถึงตัวเรา และ PIR ตรวจว่ามีคนนั่งอยู่ บนฝามีธงที่ขยับด้วย servo และปุ่มหยุดฉุกเฉิน",
+      "caption": "Gateway",
+      "cues": { "us": "ultrasonic", "pir": "PIR", "flag": "ธง", "stop": "ปุ่มหยุด" }
+    },
+    {
+      "id": "ai",
+      "text": "laptop ใช้กล้องและ AI วิเคราะห์ท่านั่ง แล้วส่งผลกลับมาที่ Gateway โดยภาพไม่ออกจากเครื่อง",
+      "caption": "AI กล้อง",
+      "cues": { "cam": "กล้อง", "back": "ส่งผลกลับ", "private": "ภาพไม่ออก" }
+    },
+    {
+      "id": "flow",
+      "text": "Gateway รวมข้อมูลทุกแหล่ง แล้วส่งขึ้น NETPIE ผ่าน MQTT ทุกหนึ่งวินาที เพื่อแสดงบน dashboard",
+      "caption": "ESP-NOW · MQTT",
+      "cues": { "merge": "รวมข้อมูล", "netpie": "NETPIE", "dash": "dashboard" }
+    },
+    {
+      "id": "alert",
+      "text": "ถ้านั่งผิดท่าต่อเนื่องห้าวินาที Gateway จะยกธงเตือน และแจ้งเข้า Discord พอกลับมานั่งตรง ธงก็ลดลงทันที",
+      "caption": "5 วินาที → ธงขึ้น",
+      "cues": { "five": "ห้าวินาที", "flag": "ยกธง", "discord": "Discord", "straight": "นั่งตรง", "down": "ลดลง" }
+    }
+  ]
+}
